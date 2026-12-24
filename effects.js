@@ -39,6 +39,11 @@
     };
   }
 
+  // Звуковые события: приложение подписывается через FX.onSound.
+  function emit(type, pitch) {
+    try { if (window.FX && window.FX.onSound) window.FX.onSound(type, pitch); } catch (e) {}
+  }
+
   /* ---------- состояние эффектов ---------- */
   const states = {};
   function getState(id, w, h, s, t, init) {
@@ -219,6 +224,7 @@
     const ang = Math.atan2(dy, dx);
     const radialVel = b.vx * nx + b.vy * ny;
     if (gapHalf > 0 && Math.abs(angDiff(ang, gapAng)) < gapHalf && radialVel > 0) {
+      emit('escape', (b.hue % 360) / 360);
       return 'escape';
     }
     // вернуть внутрь и отразить скорость
@@ -232,6 +238,7 @@
       b.squashAng = ang;
       b.flash = 1;
       if (st) burst(st, cx + nx * R, cy + ny * R, b.hue, 5, 210);
+      emit('bounce', (b.hue % 360) / 360);
       return 'bounce';
     }
     return null;
@@ -368,7 +375,7 @@
             b.vy = Math.sin(baseAng - spread * 0.6) * sp;
             b.cool = 0.25; clone.cool = 0.25;
             newborn.push(clone);
-            st.doubles++; st.total++;
+            st.doubles++; st.total++; emit('double', 0.5);
             burst(st, cx + Math.cos(ang) * R, cy + Math.sin(ang) * R, 130, 16, 340);
           }
         }
@@ -468,7 +475,7 @@
               newborn.push(c);
               st.produced++;
             }
-            if (clones > 0) burst(st, b.x, row.y, seg.hue, 12 + seg.mult * 2, 300);
+            if (clones > 0) { burst(st, b.x, row.y, seg.hue, 12 + seg.mult * 2, 300); emit('double', seg.mult / 10); }
           }
         }
         if (b.y - b.r > y + h + 30) st.balls.splice(i, 1);
@@ -548,7 +555,7 @@
               const ang = st.rand() * TAU;
               newborn.push(makeBall((a.x + b.x) / 2, (a.y + b.y) / 2,
                 Math.cos(ang) * 550, Math.sin(ang) * 550, a.r, st.rand() * 360));
-              st.total++;
+              st.total++; emit('double', 0.4);
             }
           }
         }
@@ -722,10 +729,11 @@
             if (res === 'bounce' && st.segs[segIdx] > 0) {
               st.segs[segIdx]--;
               if (st.segs[segIdx] <= 0) {
-                st.destroyed++;
+                st.destroyed++; emit('break', 0.5);
                 burst(st, cx + Math.cos(ang) * R0, cy + Math.sin(ang) * R0, 25, 26, 460);
               } else {
                 burst(st, cx + Math.cos(ang) * R0, cy + Math.sin(ang) * R0, 45, 8, 280);
+                emit('break', 0.25);
               }
             }
           }
@@ -1001,7 +1009,7 @@
           if (prev < gate && b.p >= gate) {
             const [gx, gy] = pos(gate);
             burst(st, gx, gy, 90 + gi * 90, 20, 360);
-            b.flash = 1;
+            b.flash = 1; emit('gate', gate);
           }
         });
         if (b.p >= 1) {
@@ -1106,7 +1114,7 @@
             b.vy -= 1.72 * rel * ny;
             b.vx += (st.rand() - 0.5) * 46;
             b.squash = 0.8; b.squashAng = Math.atan2(ny, nx);
-            peg.flash = 1;
+            peg.flash = 1; emit('peg', peg.hue / 360);
             burst(st, peg.x, peg.y, peg.hue, 4, 190);
           }
         });
@@ -1150,6 +1158,565 @@
     bigCounter(ctx, x + w / 2, y + 150, String(st.score), '#ffffff', 56);
   }
 
+  /* ================= 13. Фигура Лиссажу ================= */
+  function lissajous(ctx, x, y, w, h, t, s) {
+    zoneBg(ctx, x, y, w, h, s);
+    const cx = x + w / 2, cy = y + h * 0.5;
+    const A = w * 0.42, B = h * 0.36;
+    const [st, dt] = getState('lissajous', w, h, s, t, () => ({
+      rand: mulberry(111), phase: 0, loops: 0, hue: 190,
+    }));
+    // частоты медленно дрейфуют: узор никогда не повторяется дословно
+    const fa = 3 + Math.sin(t * 0.021) * 0.85;
+    const fb = 2 + Math.cos(t * 0.017) * 0.7;
+    const delta = t * 0.11;
+    if (dt > 0) {
+      const prev = st.phase;
+      st.phase += dt * 1.65;
+      st.hue = (st.hue + dt * 14) % 360;
+      if (Math.floor(st.phase / TAU) > Math.floor(prev / TAU)) {
+        st.loops++;
+        emit('gate', 0.6);
+      }
+    }
+    const pt = p => [cx + Math.sin(fa * p + delta) * A, cy + Math.sin(fb * p) * B];
+    // призрачные прошлые узоры
+    for (let ghost = 3; ghost >= 1; ghost--) {
+      ctx.save();
+      ctx.beginPath();
+      const steps = 220;
+      for (let i = 0; i <= steps; i++) {
+        const p = i / steps * TAU;
+        const gx = cx + Math.sin(fa * p + delta - ghost * 0.35) * A;
+        const gy = cy + Math.sin(fb * p - ghost * 0.12) * B;
+        i === 0 ? ctx.moveTo(gx, gy) : ctx.lineTo(gx, gy);
+      }
+      ctx.strokeStyle = hsl(st.hue + ghost * 45, 100, 62, 0.10);
+      ctx.lineWidth = 5;
+      ctx.stroke();
+      ctx.restore();
+    }
+    // светящаяся кривая с градиентом по длине
+    const steps = 340;
+    ctx.save();
+    ctx.lineCap = 'round';
+    for (let i = 1; i <= steps; i++) {
+      const p0 = (i - 1) / steps * TAU, p1 = i / steps * TAU;
+      const [x0, y0] = pt(p0), [x1, y1] = pt(p1);
+      ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1);
+      ctx.strokeStyle = hsl(st.hue + p1 * 57, 100, 64, 0.9);
+      ctx.lineWidth = 7;
+      ctx.shadowColor = hsl(st.hue + p1 * 57, 100, 62); ctx.shadowBlur = 14;
+      ctx.stroke();
+    }
+    ctx.restore();
+    // шарик-головка бежит по фигуре, оставляя яркий след
+    const headP = st.phase % TAU;
+    for (let i = 26; i >= 0; i--) {
+      const [px, py] = pt(headP - i * 0.028);
+      const k = 1 - i / 27;
+      ctx.beginPath();
+      ctx.arc(px, py, 4 + 17 * s.size * k, 0, TAU);
+      ctx.fillStyle = hsl(st.hue + headP * 57, 100, 70, k * 0.85);
+      ctx.shadowColor = hsl(st.hue, 100, 65); ctx.shadowBlur = i === 0 ? 34 : 10;
+      ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+    const [hx, hy] = pt(headP);
+    ctx.beginPath(); ctx.arc(hx - 6, hy - 7, 6, 0, TAU);
+    ctx.fillStyle = '#ffffff'; ctx.fill();
+    drawParts(ctx, st, dt);
+    bigCounter(ctx, cx, y + h - 56, String(st.loops), '#ffffff', 56);
+  }
+
+  /* ================= 14. Маятники в ряд ================= */
+  function pendulums(ctx, x, y, w, h, t, s) {
+    zoneBg(ctx, x, y, w, h, s);
+    const n = clamp(Math.round(s.count / 3), 8, 18);
+    const [st, dt] = getState('pendulums', w, h, s, t, () => ({
+      rand: mulberry(222), time: 0, cycles: 0,
+    }));
+    if (dt > 0) {
+      st.time += dt;
+      const cyc = Math.floor(st.time / 12);
+      if (cyc > st.cycles) { st.cycles = cyc; emit('gate', 0.5); }
+    }
+    const topY = y + 92;
+    const maxLen = h * 0.68;
+    // балка
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+    ctx.lineWidth = 8; ctx.lineCap = 'round';
+    ctx.shadowColor = '#ffffff'; ctx.shadowBlur = 12;
+    ctx.beginPath(); ctx.moveTo(x + 50, topY); ctx.lineTo(x + w - 50, topY); ctx.stroke();
+    ctx.restore();
+    for (let i = 0; i < n; i++) {
+      const px = x + w * (0.5 + (i - (n - 1) / 2) * 0.76 / Math.max(1, n - 1));
+      const len = maxLen * (0.55 + 0.45 * i / Math.max(1, n - 1));
+      // период зависит от длины: волна синхронизации расходится и сходится
+      const period = 2.4 * Math.sqrt(len / maxLen) + i * 0.045;
+      const ang = Math.sin(st.time * TAU / period) * 0.46;
+      const bx = px + Math.sin(ang) * len;
+      const by = topY + Math.cos(ang) * len;
+      const hue = (i * 360 / n + st.time * 9) % 360;
+      const speedK = Math.abs(Math.cos(st.time * TAU / period));
+      // дуга-следа
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(px, topY, len, Math.PI / 2 - 0.46, Math.PI / 2 + 0.46);
+      ctx.strokeStyle = hsl(hue, 100, 62, 0.13);
+      ctx.lineWidth = 4;
+      ctx.stroke();
+      // нить
+      ctx.beginPath(); ctx.moveTo(px, topY); ctx.lineTo(bx, by);
+      ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+      ctx.lineWidth = 3.5;
+      ctx.stroke();
+      ctx.restore();
+      // шарик
+      const r = (17 + speedK * 5) * s.size;
+      ctx.save();
+      ctx.shadowColor = hsl(hue, 100, 62); ctx.shadowBlur = 24 + speedK * 22;
+      const g = ctx.createRadialGradient(bx - r * 0.38, by - r * 0.42, r * 0.12, bx, by, r);
+      g.addColorStop(0, '#ffffff');
+      g.addColorStop(0.35, hsl(hue, 100, 72));
+      g.addColorStop(1, hsl(hue, 96, 48));
+      ctx.beginPath(); ctx.arc(bx, by, r, 0, TAU);
+      ctx.fillStyle = g; ctx.fill();
+      ctx.restore();
+      // точка крепления
+      ctx.beginPath(); ctx.arc(px, topY, 7, 0, TAU);
+      ctx.fillStyle = '#ffffff'; ctx.fill();
+    }
+    drawParts(ctx, st, dt);
+    bigCounter(ctx, x + w / 2, y + h - 52, String(st.cycles), '#ffffff', 54);
+  }
+
+  /* ================= 15. Пианино ================= */
+  function piano(ctx, x, y, w, h, t, s) {
+    zoneBg(ctx, x, y, w, h, s);
+    const KEYS = 14;
+    const kw = (w - 80) / KEYS;
+    const keyTop = y + h * 0.46, keyH = h * 0.42;
+    const keyX = i => x + 40 + i * kw + kw / 2;
+    // мелодия по пентатонике, бесконечный цикл с вариациями
+    const MELODY = [7, 9, 11, 9, 7, 5, 7, 4, 5, 7, 9, 7, 11, 12, 11, 9, 7, 9, 5, 4, 2, 4, 5, 7];
+    const [st, dt] = getState('piano', w, h, s, t, () => ({
+      rand: mulberry(333), idx: 0, from: MELODY[0], to: MELODY[1], p: 0,
+      notes: 0, press: {}, ball: makeBall(keyX(MELODY[0]), keyTop - 20, 0, 0, 21 * s.size, 45),
+    }));
+    if (dt > 0) {
+      const dist = Math.abs(st.to - st.from);
+      const dur = 0.34 + dist * 0.055;
+      st.p += dt / dur;
+      if (st.p >= 1) {
+        // приземление на клавишу: нота + нажатие
+        st.idx = (st.idx + 1) % MELODY.length;
+        st.from = st.to;
+        st.to = MELODY[(st.idx + 1) % MELODY.length];
+        st.p = 0;
+        st.notes++;
+        st.press[st.from] = 1;
+        st.ball.hue = (st.from * 26) % 360;
+        st.ball.squash = 1; st.ball.squashAng = Math.PI / 2;
+        emit('note', st.from / (KEYS - 1));
+        burst(st, keyX(st.from), keyTop + 10, st.ball.hue, 12, 300);
+      }
+      const bx = lerp(keyX(st.from), keyX(st.to), st.p);
+      const arc = Math.sin(st.p * Math.PI) * (105 + dist * 17);
+      st.ball.x = bx;
+      st.ball.y = keyTop - 26 - arc;
+      st.ball.trail.push({ x: bx, y: st.ball.y });
+      if (st.ball.trail.length > 20) st.ball.trail.shift();
+      Object.keys(st.press).forEach(k => {
+        st.press[k] = Math.max(0, st.press[k] - dt * 3.2);
+        if (st.press[k] <= 0) delete st.press[k];
+      });
+    }
+    // белые клавиши
+    for (let i = 0; i < KEYS; i++) {
+      const press = st.press[i] || 0;
+      const kx = x + 40 + i * kw;
+      ctx.save();
+      const g = ctx.createLinearGradient(0, keyTop, 0, keyTop + keyH);
+      g.addColorStop(0, press > 0 ? hsl(i * 26, 100, 78) : '#f8fafc');
+      g.addColorStop(1, press > 0 ? hsl(i * 26, 96, 58) : '#cbd5e1');
+      ctx.fillStyle = g;
+      ctx.shadowColor = press > 0 ? hsl(i * 26, 100, 62) : 'rgba(0,0,0,0.5)';
+      ctx.shadowBlur = press > 0 ? 34 : 8;
+      roundRectPath(ctx, kx + 3, keyTop + press * 12, kw - 6, keyH - press * 12, 14);
+      ctx.fill();
+      ctx.restore();
+    }
+    // чёрные клавиши (паттерн 2-3)
+    const blackAfter = [0, 1, 3, 4, 5, 7, 8, 10, 11, 12];
+    blackAfter.forEach(i => {
+      const kx = x + 40 + (i + 1) * kw;
+      ctx.save();
+      ctx.fillStyle = '#111827';
+      ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 10;
+      roundRectPath(ctx, kx - kw * 0.3, keyTop, kw * 0.6, keyH * 0.58, 10);
+      ctx.fill();
+      ctx.restore();
+    });
+    drawBall(ctx, st.ball);
+    drawParts(ctx, st, dt);
+    bigCounter(ctx, x + w / 2, y + 150, String(st.notes), '#ffffff', 62);
+  }
+
+  /* ================= 16. Чёрная дыра ================= */
+  function blackHole(ctx, x, y, w, h, t, s) {
+    zoneBg(ctx, x, y, w, h, s);
+    const cx = x + w / 2, cy = y + h * 0.5;
+    const coreR = Math.min(w, h) * 0.085;
+    const [st, dt] = getState('blackHole', w, h, s, t, () => ({
+      rand: mulberry(444), balls: [], eaten: 0, spawnT: 0, spin: 0, flash: 0,
+      cap: clamp(Math.round(s.count), 16, 90),
+    }));
+    if (dt > 0) {
+      st.spin += dt * 1.9;
+      st.flash = Math.max(0, st.flash - dt * 3);
+      st.spawnT -= dt;
+      if (st.spawnT <= 0 && st.balls.length < st.cap) {
+        st.spawnT = 0.16;
+        const a = st.rand() * TAU;
+        const dist = Math.max(w, h) * (0.52 + st.rand() * 0.14);
+        const px = cx + Math.cos(a) * dist, py = cy + Math.sin(a) * dist * 0.78;
+        // касательная скорость: шарик закручивается по спирали
+        const tang = 260 + st.rand() * 190;
+        const b = makeBall(px, py, -Math.sin(a) * tang, Math.cos(a) * tang,
+          (11 + st.rand() * 11) * s.size, st.rand() * 360);
+        b.alpha = 0;
+        st.balls.push(b);
+      }
+      for (let i = st.balls.length - 1; i >= 0; i--) {
+        const b = st.balls[i];
+        const dx = cx - b.x, dy = cy - b.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        const pull = 2600000 / Math.max(9000, dist * dist) * 60;
+        b.vx += dx / dist * pull * dt;
+        b.vy += dy / dist * pull * dt;
+        // лёгкое сопротивление, чтобы спираль не улетала в бесконечность
+        b.vx *= (1 - 0.06 * dt); b.vy *= (1 - 0.06 * dt);
+        stepBall(b, dt, 0);
+        if (dist < coreR + b.r * 0.4) {
+          st.balls.splice(i, 1);
+          st.eaten++;
+          st.flash = 1;
+          burst(st, cx + dx / dist * -coreR, cy + dy / dist * -coreR, b.hue, 18, 420);
+          emit('absorb', 0.5);
+        } else if (dist > Math.max(w, h) * 0.95) {
+          st.balls.splice(i, 1); // улетел — на его место родится новый
+        }
+      }
+    }
+    // аккреционный диск: вращающиеся дуги
+    for (let ring = 5; ring >= 1; ring--) {
+      const R = coreR * (1.7 + ring * 0.62);
+      const hue = 28 + ring * 16;
+      for (let seg = 0; seg < 3; seg++) {
+        const a0 = st.spin * (1.6 - ring * 0.16) + seg * TAU / 3 + ring;
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, R * 1.55, R * 0.62, -0.28, a0, a0 + 1.5);
+        ctx.strokeStyle = hsl(hue, 100, 60, 0.30 + (5 - ring) * 0.11);
+        ctx.lineWidth = 13 - ring;
+        ctx.lineCap = 'round';
+        ctx.shadowColor = hsl(hue, 100, 60); ctx.shadowBlur = 18;
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+    st.balls.forEach((b, i) => drawBall(ctx, b, i < 34));
+    // ядро и фотонное кольцо
+    ctx.save();
+    ctx.beginPath(); ctx.arc(cx, cy, coreR * 1.24, 0, TAU);
+    ctx.strokeStyle = hsl(42, 100, 66 + st.flash * 22);
+    ctx.lineWidth = 7;
+    ctx.shadowColor = hsl(42, 100, 62); ctx.shadowBlur = 36 + st.flash * 50;
+    ctx.stroke();
+    ctx.beginPath(); ctx.arc(cx, cy, coreR, 0, TAU);
+    ctx.fillStyle = '#000000';
+    ctx.shadowBlur = 0;
+    ctx.fill();
+    ctx.restore();
+    drawParts(ctx, st, dt);
+    bigCounter(ctx, cx, y + h - 56, String(st.eaten), '#ffffff', 58);
+  }
+
+  /* ================= 17. Змейка из шариков ================= */
+  function snake(ctx, x, y, w, h, t, s) {
+    zoneBg(ctx, x, y, w, h, s);
+    const m = 46, ax = x + m, ay = y + 120, aw = w - m * 2, ah = h - 120 - 100;
+    const [st, dt] = getState('snake', w, h, s, t, () => {
+      const rand = mulberry(555);
+      const foods = [];
+      for (let i = 0; i < 7; i++) foods.push({ x: ax + rand() * aw, y: ay + rand() * ah, hue: rand() * 360, pulse: rand() * TAU });
+      return {
+        rand, foods, eaten: 0, len: 16, hue: 130,
+        head: { x: ax + aw / 2, y: ay + ah / 2, ang: 0 },
+        history: [],
+      };
+    });
+    if (dt > 0) {
+      const head = st.head;
+      // цель: ближайшая еда, руление плавное
+      let target = null, best = 1e12;
+      st.foods.forEach(f => {
+        const d = (f.x - head.x) ** 2 + (f.y - head.y) ** 2;
+        if (d < best) { best = d; target = f; }
+      });
+      if (target) {
+        const want = Math.atan2(target.y - head.y, target.x - head.x);
+        const turn = clamp(angDiff(want, head.ang), -2.5 * dt, 2.5 * dt);
+        head.ang += turn + Math.sin(t * 2.2) * 0.35 * dt; // лёгкий вихляж
+      }
+      const speed = 430;
+      head.x += Math.cos(head.ang) * speed * dt;
+      head.y += Math.sin(head.ang) * speed * dt;
+      // отскок от стен арены
+      if (head.x < ax + 24) { head.x = ax + 24; head.ang = Math.PI - head.ang; }
+      if (head.x > ax + aw - 24) { head.x = ax + aw - 24; head.ang = Math.PI - head.ang; }
+      if (head.y < ay + 24) { head.y = ay + 24; head.ang = -head.ang; }
+      if (head.y > ay + ah - 24) { head.y = ay + ah - 24; head.ang = -head.ang; }
+      st.history.unshift({ x: head.x, y: head.y });
+      const maxHist = 1400;
+      if (st.history.length > maxHist) st.history.length = maxHist;
+      st.hue = (st.hue + dt * 22) % 360;
+      // поедание
+      for (let i = st.foods.length - 1; i >= 0; i--) {
+        const f = st.foods[i];
+        f.pulse += dt * 6;
+        if (Math.hypot(f.x - head.x, f.y - head.y) < 42) {
+          st.foods.splice(i, 1);
+          st.eaten++;
+          st.len = Math.min(64, st.len + 2);
+          burst(st, f.x, f.y, f.hue, 20, 360);
+          emit('eat', 0.6);
+          st.foods.push({ x: ax + st.rand() * aw, y: ay + st.rand() * ah, hue: st.rand() * 360, pulse: 0 });
+        }
+      }
+    }
+    // арена
+    ctx.save();
+    ctx.strokeStyle = rgba(s.color2, 0.8); ctx.lineWidth = 7;
+    ctx.shadowColor = s.color2; ctx.shadowBlur = 16;
+    roundRectPath(ctx, ax, ay, aw, ah, 42); ctx.stroke();
+    ctx.restore();
+    // еда
+    st.foods.forEach(f => {
+      const r = 15 + Math.sin(f.pulse) * 4;
+      ctx.save();
+      ctx.shadowColor = hsl(f.hue, 100, 62); ctx.shadowBlur = 26;
+      const g = ctx.createRadialGradient(f.x - 5, f.y - 6, 2, f.x, f.y, r);
+      g.addColorStop(0, '#ffffff');
+      g.addColorStop(0.4, hsl(f.hue, 100, 70));
+      g.addColorStop(1, hsl(f.hue, 96, 50));
+      ctx.beginPath(); ctx.arc(f.x, f.y, r, 0, TAU);
+      ctx.fillStyle = g; ctx.fill();
+      ctx.restore();
+    });
+    // тело: шарики по истории траектории через равные расстояния, от хвоста к голове
+    const bodyPts = [];
+    {
+      let acc = 0, need = 0;
+      for (let i = 0; i < st.history.length && bodyPts.length < st.len; i++) {
+        if (i > 0) acc += Math.hypot(st.history[i].x - st.history[i - 1].x, st.history[i].y - st.history[i - 1].y);
+        if (acc >= need) { bodyPts.push(st.history[i]); need = acc + 27; }
+      }
+      while (bodyPts.length < st.len && st.history.length) bodyPts.push(st.history[st.history.length - 1]);
+    }
+    for (let i = st.len - 1; i >= 0; i--) {
+      const p = bodyPts[i];
+      if (!p) continue;
+      const k = 1 - i / Math.max(1, st.len);
+      const r = (9 + 15 * k) * s.size;
+      const hue = (st.hue + i * 7) % 360;
+      ctx.save();
+      ctx.shadowColor = hsl(hue, 100, 62); ctx.shadowBlur = i === 0 ? 30 : 14;
+      const g = ctx.createRadialGradient(p.x - r * 0.38, p.y - r * 0.42, r * 0.12, p.x, p.y, r);
+      g.addColorStop(0, '#ffffff');
+      g.addColorStop(0.35, hsl(hue, 100, 72));
+      g.addColorStop(1, hsl(hue, 96, 48));
+      ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, TAU);
+      ctx.fillStyle = g; ctx.fill();
+      ctx.restore();
+      if (i === 0) {
+        // глаза
+        const ex = Math.cos(st.head.ang), ey = Math.sin(st.head.ang);
+        const px2 = -ey, py2 = ex;
+        [-1, 1].forEach(side => {
+          const exx = p.x + ex * r * 0.42 + px2 * side * r * 0.42;
+          const eyy = p.y + ey * r * 0.42 + py2 * side * r * 0.42;
+          ctx.beginPath(); ctx.arc(exx, eyy, r * 0.30, 0, TAU);
+          ctx.fillStyle = '#ffffff'; ctx.fill();
+          ctx.beginPath(); ctx.arc(exx + ex * r * 0.12, eyy + ey * r * 0.12, r * 0.15, 0, TAU);
+          ctx.fillStyle = '#111827'; ctx.fill();
+        });
+      }
+    }
+    drawParts(ctx, st, dt);
+    bigCounter(ctx, x + w / 2, y + h - 52, String(st.eaten), '#ffffff', 56);
+  }
+
+  /* ================= 18. Гонка двух шариков ================= */
+  function race(ctx, x, y, w, h, t, s) {
+    zoneBg(ctx, x, y, w, h, s);
+    const GOAL = 8; // колец на раунд
+    const [st, dt] = getState('race', w, h, s, t, () => {
+      const rand = mulberry(666);
+      const mkRacer = hue => ({
+        hue, rings: [], base: 0, current: 0, escaped: 0, shift: 0,
+        ball: makeBall(0, 0, 330, -160, 19 * s.size, hue),
+      });
+      return {
+        rand, score: [0, 0], round: 1, phase: 'run', phaseT: 0, winner: -1,
+        racers: [mkRacer(330), mkRacer(190)], slowmo: 1,
+      };
+    });
+    const cy = y + h * 0.58;
+    const centers = [x + w * 0.25, x + w * 0.75];
+    const R0 = Math.min(w * 0.185, h * 0.255);
+    const spacing = 15;
+    const visible = 4;
+
+    const ringAt = (r, idx) => {
+      while (r.base + r.rings.length <= idx) {
+        const i = r.base + r.rings.length;
+        r.rings.push({
+          gap: st.rand() * TAU,
+          speed: (0.7 + st.rand() * 1.0) * (i % 2 ? -1 : 1),
+        });
+      }
+      return r.rings[idx - r.base];
+    };
+    const resetRound = () => {
+      st.racers.forEach((r, i) => {
+        r.rings = []; r.base = 0; r.current = 0; r.escaped = 0; r.shift = 0;
+        r.ball = makeBall(centers[i] - 34, cy - 54, i === 0 ? 340 : -340, -150, 19 * s.size, r.hue);
+        r.ball.alpha = 0;
+      });
+      st.phase = 'run'; st.phaseT = 0; st.winner = -1; st.slowmo = 1;
+    };
+    if (st.racers[0].ball.x === 0 && st.racers[0].ball.y === 0) resetRound();
+
+    // камбэк: отстающему прорезь шире, лидеру чуть уже
+    const gapMult = i => {
+      const diff = st.score[1 - i] - st.score[i];
+      return clamp(1 + diff * 0.14, 0.82, 1.5);
+    };
+
+    if (dt > 0) {
+      // замедление на финише: кто-то у последнего кольца
+      const nearFinish = st.racers.some(r => r.escaped >= GOAL - 1);
+      const targetSlow = st.phase === 'celebrate' ? 0.35 : (nearFinish ? 0.5 : 1);
+      st.slowmo = lerp(st.slowmo, targetSlow, clamp(dt * 5, 0, 1));
+      const sdt0 = dt * st.slowmo;
+
+      if (st.phase === 'celebrate') {
+        st.phaseT += dt;
+        if (st.phaseT > 1.7) { st.round++; resetRound(); }
+      }
+
+      st.racers.forEach((r, i) => {
+        const cx = centers[i];
+        ringAt(r, r.current + visible + 2);
+        if (r.current - r.base > 80) {
+          const drop = r.current - r.base - 8;
+          r.rings.splice(0, drop); r.base += drop;
+        }
+        r.rings.forEach(ring => { ring.gap += ring.speed * sdt0; });
+        const cur = ringAt(r, r.current);
+        if (cur && st.phase === 'run') {
+          const ba = Math.atan2(r.ball.y - cy, r.ball.x - cx);
+          cur.gap += clamp(angDiff(ba, cur.gap), -1.5 * sdt0, 1.5 * sdt0);
+        }
+        r.shift = Math.max(0, r.shift - sdt0 * 2.6);
+        const sub = 3, sdt = sdt0 / sub;
+        for (let k = 0; k < sub; k++) {
+          stepBall(r.ball, sdt, 880);
+          keepSpeed(r.ball, 450, 880);
+          if (st.phase !== 'run') {
+            collideRing(st, r.ball, cx, cy, R0, 0, 0, 0.95);
+            continue;
+          }
+          const ring = ringAt(r, r.current);
+          const gapHalf = Math.atan2(r.ball.r * 4.2 * gapMult(i), R0);
+          const res = collideRing(st, r.ball, cx, cy, R0, ring.gap, gapHalf, 0.95);
+          if (res === 'escape') {
+            burst(st, r.ball.x, r.ball.y, r.hue, 40, 520);
+            r.escaped++;
+            r.current++;
+            r.shift = 1;
+            const dx = r.ball.x - cx, dy = r.ball.y - cy;
+            const d = Math.hypot(dx, dy) || 1;
+            const target = R0 - r.ball.r - 6;
+            r.ball.x = cx + dx / d * target;
+            r.ball.y = cy + dy / d * target;
+            if (r.escaped >= GOAL && st.phase === 'run') {
+              // финиш раунда
+              st.winner = i;
+              st.score[i]++;
+              st.phase = 'celebrate';
+              st.phaseT = 0;
+              burst(st, cx, cy, r.hue, 150, 820);
+              burst(st, x + w / 2, y + 140, 50, 90, 680);
+              emit('win', i === 0 ? 0.3 : 0.7);
+            }
+          }
+        }
+      });
+    }
+
+    // разделитель арен
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+    ctx.lineWidth = 4; ctx.setLineDash([14, 16]);
+    ctx.beginPath(); ctx.moveTo(x + w / 2, y + 210); ctx.lineTo(x + w / 2, y + h - 110); ctx.stroke();
+    ctx.restore();
+
+    st.racers.forEach((r, i) => {
+      const cx = centers[i];
+      for (let k = visible; k >= 0; k--) {
+        const ring = ringAt(r, r.current + k);
+        const R = R0 + (k + r.shift) * spacing;
+        const gapHalf = Math.atan2(r.ball.r * 4.2 * gapMult(i), R);
+        const alpha = k === 0 ? 1 : clamp(1 - k / (visible + 1), 0.25, 0.9);
+        drawRing(ctx, cx, cy, R, ring.gap, gapHalf, k === 0 ? 11 : 8,
+          hsl(r.hue + k * 22, 100, 62, alpha), k === 0 ? 22 : 10);
+      }
+      drawBall(ctx, r.ball);
+      // прогресс раунда: точки-кольца
+      for (let k = 0; k < GOAL; k++) {
+        const px = cx + (k - (GOAL - 1) / 2) * 34;
+        ctx.beginPath(); ctx.arc(px, y + h - 118, 11, 0, TAU);
+        ctx.fillStyle = k < r.escaped ? hsl(r.hue, 100, 62) : 'rgba(255,255,255,0.18)';
+        ctx.shadowColor = hsl(r.hue, 100, 62);
+        ctx.shadowBlur = k < r.escaped ? 16 : 0;
+        ctx.fill();
+        ctx.shadowBlur = 0;
+      }
+      bigCounter(ctx, cx, y + h - 58, String(r.escaped), hsl(r.hue, 100, 70), 52);
+    });
+    drawParts(ctx, st, dt);
+
+    // табло счёта цифрами двух цветов
+    bigCounter(ctx, x + w / 2 - 118, y + 122, String(st.score[0]), hsl(330, 100, 68), 118);
+    bigCounter(ctx, x + w / 2, y + 122, ':', 'rgba(255,255,255,0.85)', 96);
+    bigCounter(ctx, x + w / 2 + 118, y + 122, String(st.score[1]), hsl(190, 100, 68), 118);
+    // корона победителю раунда — вспышка над его счётом
+    if (st.phase === 'celebrate' && st.winner >= 0) {
+      const wx = x + w / 2 + (st.winner === 0 ? -118 : 118);
+      ctx.save();
+      ctx.beginPath(); ctx.arc(wx, y + 122, 86 + Math.sin(t * 14) * 7, 0, TAU);
+      ctx.strokeStyle = hsl(st.racers[st.winner].hue, 100, 68);
+      ctx.lineWidth = 8;
+      ctx.shadowColor = hsl(st.racers[st.winner].hue, 100, 62); ctx.shadowBlur = 34;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
   window.FX = {
     list: [
       { id: 'ring-escape', name: 'Побег из колец', icon: '⭕', draw: ringEscape },
@@ -1164,6 +1731,12 @@
       { id: 'paint',       name: 'Закрашивание',   icon: '🎨', draw: paint },
       { id: 'spiral-run',  name: 'Спираль к центру', icon: '🌀', draw: spiralRun },
       { id: 'plinko',      name: 'Плинко',         icon: '🔺', draw: plinko },
+      { id: 'lissajous',   name: 'Лиссажу',        icon: '〰️', draw: lissajous },
+      { id: 'pendulums',   name: 'Маятники',       icon: '🕰️', draw: pendulums },
+      { id: 'piano',       name: 'Пианино',        icon: '🎹', draw: piano },
+      { id: 'black-hole',  name: 'Чёрная дыра',    icon: '🕳️', draw: blackHole },
+      { id: 'snake',       name: 'Змейка',         icon: '🐍', draw: snake },
+      { id: 'race',        name: 'Гонка',          icon: '🏁', draw: race },
     ],
     draw(id, ctx, x, y, w, h, t, s, progress) {
       const fx = this.list.find(f => f.id === id) || this.list[0];

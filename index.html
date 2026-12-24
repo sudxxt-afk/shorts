@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Shorts Залипалки — редактор</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
-<link rel="stylesheet" href="style.css?v=5">
+<link rel="stylesheet" href="style.css?v=6">
 </head>
 <body>
 <header class="topbar">
@@ -137,6 +137,25 @@
         </div>
         <label class="fld"><span>Фон зоны</span><input type="color" id="fxBg" value="#0b1020"></label>
         <div class="palettes" id="palettes"></div>
+        <label class="check big"><input type="checkbox" id="soundOn" checked> 🔊 Звук залипалки</label>
+        <label class="fld"><span>Громкость звука <b id="soundVolVal">35%</b></span></label>
+        <input type="range" id="soundVol" min="0" max="100" value="35">
+        <label class="fld"><span>Набор звуков</span>
+          <select id="soundSet">
+            <option value="soft">Мягкий</option>
+            <option value="glass">Стекло</option>
+            <option value="wood">Дерево</option>
+          </select>
+        </label>
+        <label class="check big"><input type="checkbox" id="mutateOn" checked> 🧬 Случайные мутации</label>
+        <label class="fld"><span>Мутация каждые</span>
+          <select id="mutateEvery">
+            <option value="15">15 секунд</option>
+            <option value="30" selected>30 секунд</option>
+            <option value="60">60 секунд</option>
+          </select>
+        </label>
+        <p class="hint">Мутации плавно меняют палитру или скорость, чтобы залипалка не приедалась на длинном ролике. Звук подмешивается в экспорт.</p>
       </section>
     </div>
 
@@ -193,7 +212,7 @@
 <video id="srcVideo" playsinline crossorigin="anonymous" hidden></video>
 <div id="toast" class="toast" hidden></div>
 
-<script src="effects.js?v=5"></script>
-<script src="app.js?v=5"></script>
+<script src="effects.js?v=6"></script>
+<script src="app.js?v=6"></script>
 </body>
 </html>

@@ -20,6 +20,8 @@
     title: '', titleSize: 72, titleColor: '#ffffff', titleBg: '#000000', titleBgOn: true,
     watermark: '',
     safeZones: false,
+    soundOn: true, soundVol: 35, soundSet: 'soft',
+    mutateOn: true, mutateEvery: 30,
     banners: [],        // {id,name,kind,el,url,x,y,w,opacity,start,end}
     exporting: false,
   };
@@ -43,6 +45,8 @@
     { name: '💥 Столкновения', sub: 'каскад шариков', apply: { effect: 'collision', effectOn: true, zoneH: 40, count: 45, speed: 1, size: 1, palette: 1 } },
     { name: '🧩 Разрушение', sub: 'пробей стену', apply: { effect: 'shatter', effectOn: true, zoneH: 40, count: 40, speed: 1, size: 1, palette: 5 } },
     { name: '🎨 Закрашивание', sub: 'радужный след', apply: { effect: 'paint', effectOn: true, zoneH: 40, count: 40, speed: 1, size: 1, palette: 4 } },
+    { name: '🏁 Гонка', sub: 'два шарика, кто быстрее', apply: { effect: 'race', effectOn: true, zoneH: 40, count: 40, speed: 1, size: 1, palette: 0 } },
+    { name: '🎹 Пианино', sub: 'шарик играет мелодию', apply: { effect: 'piano', effectOn: true, zoneH: 40, count: 40, speed: 1, size: 1, palette: 5 } },
     { name: '🚫 Без залипалки', sub: 'видео на весь экран', apply: { effectOn: false } },
   ];
 
@@ -64,7 +68,8 @@
 
   /* ---------- настройки: сохранение ---------- */
   const SETTING_KEYS = ['effectOn','effect','zoneH','count','speed','size','zoneAlpha','color1','color2','fxBg',
-    'bgMode','bgColor','vidScale','vidX','vidY','fitMode','title','titleSize','titleColor','titleBg','titleBgOn','watermark'];
+    'bgMode','bgColor','vidScale','vidX','vidY','fitMode','title','titleSize','titleColor','titleBg','titleBgOn','watermark',
+    'soundOn','soundVol','soundSet','mutateOn','mutateEvery'];
   function collectSettings() {
     const o = {};
     SETTING_KEYS.forEach(k => { o[k] = state[k]; });
@@ -164,6 +169,11 @@
     $('titleColor').value = state.titleColor; $('titleBg').value = state.titleBg;
     $('titleBgOn').checked = state.titleBgOn;
     $('watermark').value = state.watermark;
+    $('soundOn').checked = state.soundOn;
+    $('soundVol').value = state.soundVol; $('soundVolVal').textContent = state.soundVol + '%';
+    $('soundSet').value = state.soundSet;
+    $('mutateOn').checked = state.mutateOn;
+    $('mutateEvery').value = String(state.mutateEvery);
     buildEffectsGrid();
   }
 
@@ -354,6 +364,168 @@
   });
   canvas.addEventListener('pointerup', () => { drag = null; });
 
+
+  /* ---------- звук залипалки (WebAudio синтез) ---------- */
+  let audioCtx = null, masterGain = null, exportDest = null, videoSrcNode = null, noiseBuf = null;
+  let activeVoices = 0;
+  const lastSoundAt = {};
+  const PENTA = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24];
+  function ensureAudio() {
+    if (audioCtx) {
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      return audioCtx;
+    }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    try {
+      audioCtx = new AC();
+      const comp = audioCtx.createDynamicsCompressor();
+      comp.threshold.value = -22; comp.ratio.value = 8;
+      comp.connect(audioCtx.destination);
+      exportDest = audioCtx.createMediaStreamDestination();
+      comp.connect(exportDest);
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = state.soundOn ? state.soundVol / 100 * 0.5 : 0;
+      masterGain.connect(comp);
+      // шум для хруста разрушения
+      noiseBuf = audioCtx.createBuffer(1, audioCtx.sampleRate * 0.25, audioCtx.sampleRate);
+      const data = noiseBuf.getChannelData(0);
+      for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / data.length);
+      // звук исходного видео через тот же граф: микс в экспорт одной дорожкой
+      try {
+        videoSrcNode = audioCtx.createMediaElementSource(video);
+        const vg = audioCtx.createGain();
+        vg.gain.value = 0.92;
+        videoSrcNode.connect(vg);
+        vg.connect(comp);
+      } catch (e) { /* если не вышло, экспорт возьмёт captureStream */ }
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    } catch (e) { audioCtx = null; }
+    return audioCtx;
+  }
+  function applySoundSettings() {
+    if (masterGain && audioCtx) {
+      masterGain.gain.setTargetAtTime(
+        state.soundOn ? state.soundVol / 100 * 0.5 : 0, audioCtx.currentTime, 0.05);
+    }
+  }
+  function tone(freq, dur, vol, type, when) {
+    if (!audioCtx || activeVoices >= 9) return;
+    const t0 = audioCtx.currentTime + (when || 0);
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    const set = state.soundSet;
+    osc.type = type || (set === 'glass' ? 'triangle' : set === 'wood' ? 'square' : 'sine');
+    osc.frequency.value = freq;
+    let peak = vol;
+    if (set === 'wood') peak *= 0.55;
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(peak, t0 + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
+    let node = osc;
+    if (set === 'wood') {
+      const f = audioCtx.createBiquadFilter();
+      f.type = 'lowpass'; f.frequency.value = 1400;
+      osc.connect(f); node = f;
+    }
+    node.connect(g); g.connect(masterGain);
+    if (set === 'glass') { // стеклянный обертон
+      const o2 = audioCtx.createOscillator();
+      const g2 = audioCtx.createGain();
+      o2.type = 'sine'; o2.frequency.value = freq * 2.76;
+      g2.gain.setValueAtTime(peak * 0.35, t0);
+      g2.gain.exponentialRampToValueAtTime(0.0008, t0 + dur * 0.6);
+      o2.connect(g2); g2.connect(masterGain);
+      o2.start(t0); o2.stop(t0 + dur);
+    }
+    activeVoices++;
+    osc.onended = () => { activeVoices = Math.max(0, activeVoices - 1); };
+    osc.start(t0); osc.stop(t0 + dur + 0.03);
+  }
+  function noiseHit(dur, vol, freq) {
+    if (!audioCtx || !noiseBuf || activeVoices >= 9) return;
+    const t0 = audioCtx.currentTime;
+    const src = audioCtx.createBufferSource();
+    src.buffer = noiseBuf;
+    const f = audioCtx.createBiquadFilter();
+    f.type = 'bandpass'; f.frequency.value = freq || 900; f.Q.value = 0.9;
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(vol, t0);
+    g.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
+    src.connect(f); f.connect(g); g.connect(masterGain);
+    activeVoices++;
+    src.onended = () => { activeVoices = Math.max(0, activeVoices - 1); };
+    src.start(t0); src.stop(t0 + dur + 0.02);
+  }
+  function noteFreq(pitch, base) {
+    const idx = Math.max(0, Math.min(PENTA.length - 1, Math.round((pitch || 0) * (PENTA.length - 1))));
+    return (base || 392) * Math.pow(2, PENTA[idx] / 12);
+  }
+  function playFxSound(type, pitch) {
+    if (!state.soundOn || !state.effectOn) return;
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = performance.now();
+    // троттлинг: при сотнях шариков не превращаемся в кашу
+    const minGap = { bounce: 55, peg: 45, double: 90, break: 80, note: 0 }[type] ?? 60;
+    if (lastSoundAt[type] && now - lastSoundAt[type] < minGap) return;
+    lastSoundAt[type] = now;
+    if (type === 'bounce') tone(noteFreq(pitch), 0.16, 0.16);
+    else if (type === 'peg') tone(noteFreq(pitch, 523), 0.13, 0.13);
+    else if (type === 'note') tone(261.63 * Math.pow(2, Math.round((pitch || 0) * 13) / 12 * 1.0), 0.55, 0.30, 'triangle');
+    else if (type === 'escape') { const b = noteFreq(pitch, 440); [0, 4, 7, 12].forEach((st, i) => tone(b * Math.pow(2, st / 12), 0.34, 0.20, null, i * 0.055)); }
+    else if (type === 'double') { const b = noteFreq(pitch, 494); tone(b, 0.14, 0.16); tone(b * 1.5, 0.18, 0.16, null, 0.05); }
+    else if (type === 'gate') tone(noteFreq(pitch, 587), 0.22, 0.17);
+    else if (type === 'break') noiseHit(0.11, 0.20, 700 + (pitch || 0) * 900);
+    else if (type === 'absorb') { const b = 620; tone(b, 0.28, 0.16, 'sine'); tone(b * 0.5, 0.34, 0.14, 'sine', 0.07); }
+    else if (type === 'eat') tone(noteFreq(pitch, 659), 0.15, 0.18);
+    else if (type === 'win') [0, 4, 7, 12, 16].forEach((st, i) => tone(523 * Math.pow(2, st / 12), 0.42, 0.24, 'triangle', i * 0.09));
+  }
+  if (window.FX) window.FX.onSound = playFxSound;
+  // политика автоплея: звук оживает после первого взаимодействия
+  ['pointerdown', 'keydown'].forEach(ev =>
+    document.addEventListener(ev, () => { if (state.soundOn) ensureAudio(); }, { passive: true }));
+
+  /* ---------- случайные мутации ---------- */
+  let mutateTimer = 0, mutateSpeedFactor = 1, mutateSpeedTarget = 1;
+  let colorFrom = null, colorTo = null, colorMix = 1;
+  function hexToRgb(hex) {
+    const n = parseInt(String(hex).replace('#', ''), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  function rgbToHex(c) {
+    return '#' + c.map(v => Math.round(Math.max(0, Math.min(255, v))).toString(16).padStart(2, '0')).join('');
+  }
+  function runMutation() {
+    if (Math.random() < 0.55) {
+      // палитра: плавный переход цветов за ~3 секунды
+      const p = PALETTES[Math.floor(Math.random() * PALETTES.length)];
+      colorFrom = [state.color1, state.color2, state.fxBg].map(hexToRgb);
+      colorTo = p.map(hexToRgb);
+      colorMix = 0;
+    } else {
+      // скорость: плавный дрейф множителя
+      mutateSpeedTarget = 0.78 + Math.random() * 0.62;
+    }
+  }
+  function stepMutations(dt) {
+    if (!state.mutateOn || !state.effectOn) return;
+    mutateTimer += dt;
+    if (mutateTimer >= Math.max(5, state.mutateEvery)) {
+      mutateTimer = 0;
+      runMutation();
+    }
+    mutateSpeedFactor += (mutateSpeedTarget - mutateSpeedFactor) * Math.min(1, dt * 0.5);
+    if (colorMix < 1 && colorFrom && colorTo) {
+      colorMix = Math.min(1, colorMix + dt / 3);
+      const k = colorMix * colorMix * (3 - 2 * colorMix);
+      const mix = i => rgbToHex(colorFrom[i].map((v, j) => v + (colorTo[i][j] - v) * k));
+      state.color1 = mix(0); state.color2 = mix(1); state.fxBg = mix(2);
+      if (colorMix >= 1) {
+        $('fxColor1').value = state.color1; $('fxColor2').value = state.color2; $('fxBg').value = state.fxBg;
+      }
+    }
+  }
+
   /* ---------- отрисовка кадра ---------- */
   let fxTime = 0, lastTs = performance.now();
   function drawFrame(forExport) {
@@ -400,7 +572,7 @@
       ctx.save();
       ctx.globalAlpha = state.zoneAlpha / 100;
       window.FX.draw(state.effect, ctx, 0, vidH, W, zonePx, fxTime, {
-        count: state.count, speed: state.speed, size: state.size,
+        count: state.count, speed: state.speed * mutateSpeedFactor, size: state.size,
         color1: state.color1, color2: state.color2, bg: state.fxBg,
       }, progress());
       ctx.restore();
@@ -515,7 +687,8 @@
   function loop(ts) {
     const dt = Math.min(0.05, (ts - lastTs) / 1000);
     lastTs = ts;
-    fxTime += dt * state.speed;
+    stepMutations(dt);
+    fxTime += dt * state.speed * mutateSpeedFactor;
     // зацикливание по обрезке в предпросмотре
     if (!state.exporting && state.playing && duration() && video.currentTime >= trimEndEff() - 0.03) {
       video.currentTime = state.trimStart;
@@ -564,12 +737,18 @@
     if (!mime) { toast('Браузер не поддерживает запись видео. Нужен Chrome/Edge'); return false; }
     const fps = +$('expFps').value;
     const stream = canvas.captureStream(fps);
-    // звук исходника
-    if ($('expAudio').checked) {
-      try {
-        const vs = video.captureStream ? video.captureStream() : video.mozCaptureStream();
-        vs.getAudioTracks().forEach(tr => stream.addTrack(tr));
-      } catch (e) { /* без звука */ }
+    // звук: микс исходника и синтеза залипалки одной дорожкой
+    if ($('expAudio').checked || state.soundOn) {
+      ensureAudio();
+      applySoundSettings();
+      if (exportDest && videoSrcNode) {
+        exportDest.stream.getAudioTracks().forEach(tr => stream.addTrack(tr));
+      } else if ($('expAudio').checked) {
+        try {
+          const vs = video.captureStream ? video.captureStream() : video.mozCaptureStream();
+          vs.getAudioTracks().forEach(tr => stream.addTrack(tr));
+        } catch (e) { /* без звука */ }
+      }
     }
     const rec = new MediaRecorder(stream, {
       mimeType: mime,
@@ -736,6 +915,20 @@
     $('fxColor1').oninput = e => { state.color1 = e.target.value; autosave(); };
     $('fxColor2').oninput = e => { state.color2 = e.target.value; autosave(); };
     $('fxBg').oninput = e => { state.fxBg = e.target.value; autosave(); };
+
+    $('soundOn').onchange = e => {
+      state.soundOn = e.target.checked;
+      if (state.soundOn) ensureAudio();
+      applySoundSettings(); autosave();
+    };
+    $('soundVol').oninput = e => {
+      state.soundVol = +e.target.value;
+      $('soundVolVal').textContent = state.soundVol + '%';
+      applySoundSettings(); autosave();
+    };
+    $('soundSet').onchange = e => { state.soundSet = e.target.value; ensureAudio(); autosave(); };
+    $('mutateOn').onchange = e => { state.mutateOn = e.target.checked; mutateTimer = 0; autosave(); };
+    $('mutateEvery').onchange = e => { state.mutateEvery = +e.target.value; mutateTimer = 0; autosave(); };
 
     $('btnRandom').onclick = () => {
       const list = window.FX.list;
