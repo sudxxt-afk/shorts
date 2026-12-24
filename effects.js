@@ -125,10 +125,17 @@
   }
 
   function makeBall(px, py, vx, vy, r, hue) {
-    return { x: px, y: py, vx, vy, r, hue, trail: [], squash: 0, squashAng: 0, cool: 0, flash: 0 };
+    return { x: px, y: py, vx, vy, r, hue, trail: [], squash: 0, squashAng: 0, cool: 0, flash: 0, age: 0, alpha: 1, fading: 0 };
   }
 
   function stepBall(b, dt, gravity) {
+    b.age += dt;
+    if (b.fading > 0) {
+      b.fading += dt;
+      b.alpha = clamp(1 - b.fading / 0.65, 0, 1);
+    } else if (b.alpha < 1) {
+      b.alpha = clamp(b.alpha + dt * 2.2, 0, 1); // мягкое появление
+    }
     b.vy += (gravity || 0) * dt;
     b.x += b.vx * dt;
     b.y += b.vy * dt;
@@ -140,6 +147,10 @@
   }
 
   function drawBall(ctx, b, withTrail) {
+    const alpha = b.alpha === undefined ? 1 : b.alpha;
+    if (alpha <= 0.01) return;
+    ctx.save();
+    ctx.globalAlpha = alpha;
     if (withTrail !== false && b.trail.length > 2) {
       for (let i = 0; i < b.trail.length; i++) {
         const p = b.trail[i];
@@ -168,6 +179,21 @@
     ctx.arc(-b.r * 0.36, -b.r * 0.42, b.r * 0.2, 0, TAU);
     ctx.fillStyle = 'rgba(255,255,255,0.95)'; ctx.fill();
     ctx.restore();
+    ctx.restore();
+  }
+
+  // Мягкий лимит шариков: при переполнении самые старые растворяются,
+  // поток рождений не останавливается никогда.
+  function recycleBalls(st, cap) {
+    const alive = st.balls.filter(b => !b.fading);
+    if (alive.length > cap) {
+      alive.sort((a, b) => b.age - a.age)
+        .slice(0, alive.length - cap)
+        .forEach(b => { b.fading = 0.0001; });
+    }
+    for (let i = st.balls.length - 1; i >= 0; i--) {
+      if (st.balls[i].fading > 0.7) st.balls.splice(i, 1);
+    }
   }
 
   // Кольцо с прорезью. gapAng — центр прорези, gapHalf — полуширина в радианах.
@@ -223,30 +249,38 @@
     const cx = x + w / 2, cy = y + h * 0.52;
     const [st, dt] = getState('ringEscape', w, h, s, t, () => {
       const rand = mulberry(424242);
-      const total = clamp(Math.round(s.count), 8, 120);
-      const rings = [];
-      for (let i = 0; i < total; i++) {
-        rings.push({
-          gap: rand() * TAU,
-          speed: (0.65 + rand() * 1.05) * (i % 2 ? -1 : 1),
-          hue: (i * 37) % 360,
-        });
-      }
+      const batch = clamp(Math.round(s.count), 8, 120);
       return {
-        rand, total, rings, current: 0, escaped: 0, done: 0, shift: 0,
+        rand, batch, rings: [], base: 0, current: 0, escaped: 0, shift: 0,
         ball: makeBall(cx - 40, cy - 60, 330, -160, 20 * s.size, 330),
       };
     });
     const R0 = Math.min(w, h) * 0.235;      // радиус текущего кольца (камера)
     const spacing = 21;
     const visible = Math.floor((Math.min(w, h) * 0.44 - R0) / spacing);
+    // Кольца генерируются бесконечно по мере побега: снаружи всегда есть новые.
+    const ringAt = idx => {
+      while (st.base + st.rings.length <= idx) {
+        const i = st.base + st.rings.length;
+        st.rings.push({
+          gap: st.rand() * TAU,
+          speed: (0.65 + st.rand() * 1.05) * (i % 2 ? -1 : 1),
+          hue: (i * 37) % 360,
+        });
+      }
+      return st.rings[idx - st.base];
+    };
+    ringAt(st.current + visible + 2);
+    // старые кольца выбрасываем, чтобы за 10 минут массив не рос
+    if (st.current - st.base > 160) {
+      const drop = st.current - st.base - 8;
+      st.rings.splice(0, drop);
+      st.base += drop;
+    }
 
-    if (st.done > 0) {
-      st.done -= dt;
-      if (st.done <= 0) { delete states.ringEscape; return; }
-    } else if (dt > 0) {
+    if (dt > 0) {
       st.rings.forEach(r => { r.gap += r.speed * dt; });
-      const cur = st.rings[st.current];
+      const cur = ringAt(st.current);
       if (cur) {
         const ba = Math.atan2(st.ball.y - cy, st.ball.x - cx);
         cur.gap += clamp(angDiff(ba, cur.gap), -1.45 * dt, 1.45 * dt);
@@ -256,8 +290,7 @@
       for (let k = 0; k < sub; k++) {
         stepBall(st.ball, sdt, 880);
         keepSpeed(st.ball, 440, 860);
-        const ring = st.rings[st.current];
-        if (!ring) break;
+        const ring = ringAt(st.current);
         const gapHalf = Math.atan2(st.ball.r * 4.2, R0);
         const res = collideRing(st, st.ball, cx, cy, R0, ring.gap, gapHalf, 0.95);
         if (res === 'escape') {
@@ -266,11 +299,7 @@
           st.current++;
           st.shift = 1;
           st.ball.hue = (st.ball.hue + 47) % 360;
-          if (st.current >= st.total) {
-            st.done = 1.6;
-            burst(st, cx, cy, 50, 130, 720);
-            break;
-          }
+          if (st.escaped % st.batch === 0) burst(st, cx, cy, 50, 90, 680);
           // шарик теперь внутри следующего кольца того же экранного радиуса:
           // подтянуть его к центру, сохранив направление полёта
           const dx = st.ball.x - cx, dy = st.ball.y - cy;
@@ -285,8 +314,7 @@
     // кольца: текущее + следующие, с анимацией сдвига камеры
     for (let i = visible; i >= 0; i--) {
       const idx = st.current + i;
-      if (idx >= st.total) continue;
-      const ring = st.rings[idx];
+      const ring = ringAt(idx);
       const R = R0 + (i + st.shift) * spacing;
       const gapHalf = Math.atan2(st.ball.r * 4.2, R);
       const alpha = i === 0 ? 1 : clamp(1 - i / (visible + 1), 0.25, 0.9);
@@ -295,7 +323,7 @@
     }
     drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
-    bigCounter(ctx, cx, y + h - 62, `${st.escaped}/${st.total}`, '#ffffff', 58);
+    bigCounter(ctx, cx, y + h - 62, String(st.escaped), '#ffffff', 58);
   }
 
   /* ================= 2. Удвоение ×2 на кольце ================= */
@@ -306,18 +334,16 @@
     const [st, dt] = getState('doubler', w, h, s, t, () => ({
       rand: mulberry(777),
       balls: [makeBall(cx - 60, cy - 90, 360, -120, 20 * s.size, 320)],
-      gate: -Math.PI / 2, doubles: 0, done: 0,
+      gate: -Math.PI / 2, doubles: 0, total: 1,
       cap: clamp(Math.round(s.count) * 3, 24, 180),
     }));
     const gateHalf = 0.72;
 
-    if (st.done > 0) {
-      st.done -= dt;
-      if (st.done <= 0) { delete states.doubler; return; }
-    } else if (dt > 0) {
+    if (dt > 0) {
       st.gate += dt * 0.3;
-      if (st.balls.length) {
-        const ba = Math.atan2(st.balls[0].y - cy, st.balls[0].x - cx);
+      const leader = st.balls.find(b => !b.fading);
+      if (leader) {
+        const ba = Math.atan2(leader.y - cy, leader.x - cx);
         st.gate += clamp(angDiff(ba, st.gate), -1.15 * dt, 1.15 * dt);
       }
       const newborn = [];
@@ -330,8 +356,8 @@
           const ang = Math.atan2(dy, dx);
           const inGate = Math.abs(angDiff(ang, st.gate)) < gateHalf;
           const res = collideRing(st, b, cx, cy, R, 0, 0, 0.96);
-          if (res === 'bounce' && inGate && b.cool <= 0 &&
-              st.balls.length + newborn.length < st.cap) {
+          if (res === 'bounce' && inGate && b.cool <= 0 && !b.fading &&
+              st.balls.length + newborn.length < st.cap + 24) {
             const clone = makeBall(b.x, b.y, 0, 0, b.r, (b.hue + 55) % 360);
             const sp = Math.hypot(b.vx, b.vy);
             const baseAng = Math.atan2(b.vy, b.vx);
@@ -342,7 +368,7 @@
             b.vy = Math.sin(baseAng - spread * 0.6) * sp;
             b.cool = 0.25; clone.cool = 0.25;
             newborn.push(clone);
-            st.doubles++;
+            st.doubles++; st.total++;
             burst(st, cx + Math.cos(ang) * R, cy + Math.sin(ang) * R, 130, 16, 340);
           }
         }
@@ -350,10 +376,8 @@
       st.balls.push(...newborn);
       // столкновения шариков между собой (пока их немного)
       if (st.balls.length <= 80) collidePairs(st.balls);
-      if (st.balls.length >= st.cap) {
-        st.done = 1.8;
-        burst(st, cx, cy, 130, 110, 680);
-      }
+      // лимит мягкий: старые растворяются, удвоение идёт вечно
+      recycleBalls(st, st.cap);
     }
 
     drawRing(ctx, cx, cy, R, 0, 0, 10, rgba(s.color2, 0.95), 20);
@@ -370,7 +394,7 @@
 
     st.balls.forEach((b, i) => drawBall(ctx, b, i < 26));
     drawParts(ctx, st, dt);
-    bigCounter(ctx, cx, y + h - 58, String(st.balls.length), '#ffffff', 58);
+    bigCounter(ctx, cx, y + h - 58, String(st.total), '#ffffff', 58);
   }
 
   function collidePairs(balls) {
@@ -469,7 +493,7 @@
     });
     st.balls.forEach((b, i) => drawBall(ctx, b, i < 20));
     drawParts(ctx, st, dt);
-    bigCounter(ctx, x + w / 2, y + 150, String(st.balls.length), '#ffffff', 64);
+    bigCounter(ctx, x + w / 2, y + 150, String(st.produced), '#ffffff', 64);
   }
 
   /* ================= 4. Столкновения рождают шарики ================= */
@@ -484,13 +508,10 @@
         balls.push(makeBall(ax + aw * (0.25 + rand() * 0.5), ay + ah * (0.25 + rand() * 0.5),
           Math.cos(a) * 540, Math.sin(a) * 540, 21 * s.size, rand() * 360));
       }
-      return { rand, balls, hits: 0, spawnCool: 0, done: 0, cap: clamp(Math.round(s.count) * 2, 20, 110) };
+      return { rand, balls, hits: 0, total: balls.length, spawnCool: 0, cap: clamp(Math.round(s.count) * 2, 20, 110) };
     });
 
-    if (st.done > 0) {
-      st.done -= dt;
-      if (st.done <= 0) { delete states.collision; return; }
-    } else if (dt > 0) {
+    if (dt > 0) {
       st.spawnCool = Math.max(0, st.spawnCool - dt);
       st.balls.forEach(b => {
         stepBall(b, dt, 0);
@@ -522,17 +543,19 @@
               st.hits++;
               burst(st, (a.x + b.x) / 2, (a.y + b.y) / 2, (a.hue + b.hue) / 2, 10, 300);
             }
-            if (st.spawnCool <= 0 && st.balls.length + newborn.length < st.cap) {
+            if (st.spawnCool <= 0 && !a.fading && !b.fading && st.balls.length + newborn.length < st.cap + 20) {
               st.spawnCool = 0.34;
               const ang = st.rand() * TAU;
               newborn.push(makeBall((a.x + b.x) / 2, (a.y + b.y) / 2,
                 Math.cos(ang) * 550, Math.sin(ang) * 550, a.r, st.rand() * 360));
+              st.total++;
             }
           }
         }
       }
       st.balls.push(...newborn);
-      if (st.balls.length >= st.cap) { st.done = 1.8; burst(st, x + w / 2, y + h / 2, 50, 120, 700); }
+      // лимит мягкий: старые растворяются, каскад продолжается вечно
+      recycleBalls(st, st.cap);
     }
 
     ctx.save();
@@ -542,7 +565,7 @@
     ctx.restore();
     st.balls.forEach((b, i) => drawBall(ctx, b, i < 30));
     drawParts(ctx, st, dt);
-    bigCounter(ctx, x + w / 2, y + h - 52, String(st.balls.length), '#ffffff', 50);
+    bigCounter(ctx, x + w / 2, y + h - 52, String(st.total), '#ffffff', 50);
   }
 
   function roundRectPath(ctx, px, py, pw, ph, r) {
@@ -561,13 +584,19 @@
     const cx = x + w / 2, cy = y + h * 0.52;
     const R = Math.min(w, h) * 0.37;
     const [st, dt] = getState('grow', w, h, s, t, () => ({
-      rand: mulberry(5150), bounces: 0, done: 0,
+      rand: mulberry(5150), bounces: 0, cycles: 0, phase: 'grow', phaseT: 0, fromR: 0,
       ball: makeBall(cx - 80, cy - 120, 380, -80, 18 * s.size, 200),
     }));
-    if (st.done > 0) {
-      st.done -= dt;
-      if (st.done <= 0) { delete states.grow; return; }
-    } else if (dt > 0) {
+    if (dt > 0) {
+      const startR = 18 * s.size, maxR = R * 0.7;
+      if (st.phase === 'deflate') {
+        // предел достигнут: шарик плавно сдувается обратно, полёт не прерывается
+        st.phaseT += dt;
+        const k = clamp(st.phaseT / 1.1, 0, 1);
+        const ease = k * k * (3 - 2 * k);
+        st.ball.r = lerp(st.fromR, startR, ease);
+        if (k >= 1) { st.phase = 'grow'; st.phaseT = 0; }
+      }
       const sub = 3, sdt = dt / sub;
       for (let k = 0; k < sub; k++) {
         stepBall(st.ball, sdt, 820);
@@ -575,12 +604,14 @@
         const res = collideRing(st, st.ball, cx, cy, R, 0, 0, 0.97);
         if (res === 'bounce') {
           st.bounces++;
-          st.ball.r = Math.min(R * 0.7, st.ball.r * 1.095 + 1.1);
           st.ball.hue = (st.ball.hue + 24) % 360;
-          if (st.ball.r >= R * 0.7) {
-            st.done = 1.6;
-            burst(st, st.ball.x, st.ball.y, st.ball.hue, 150, 760);
-            break;
+          if (st.phase === 'grow') {
+            st.ball.r = Math.min(maxR, st.ball.r * 1.095 + 1.1);
+            if (st.ball.r >= maxR) {
+              st.phase = 'deflate'; st.phaseT = 0; st.fromR = st.ball.r;
+              st.cycles++;
+              burst(st, st.ball.x, st.ball.y, st.ball.hue, 130, 740);
+            }
           }
         }
       }
@@ -588,7 +619,7 @@
     drawRing(ctx, cx, cy, R, 0, 0, 10, rgba(s.color2, 0.95), 20);
     const pct = Math.round(st.ball.r / R * 100);
     bigCounter(ctx, cx, cy, pct + '%', 'rgba(255,255,255,0.20)', 150);
-    if (st.done <= 0) drawBall(ctx, st.ball);
+    drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
     bigCounter(ctx, cx, y + h - 56, String(st.bounces), '#ffffff', 56);
   }
@@ -599,15 +630,20 @@
     const cx = x + w / 2, cy = y + h * 0.52;
     const R = Math.min(w, h) * 0.37;
     const [st, dt] = getState('shrink', w, h, s, t, () => ({
-      rand: mulberry(6161), bounces: 0, done: 0, rot: 0,
+      rand: mulberry(6161), bounces: 0, cycles: 0, phase: 'shrink', phaseT: 0, fromR: 0, rot: 0,
       ball: makeBall(cx, cy - R * 0.3, 300, 0, R * 0.5 * Math.min(1.4, s.size), 280),
     }));
     const startR = R * 0.5 * Math.min(1.4, s.size);
-    if (st.done > 0) {
-      st.done -= dt;
-      if (st.done <= 0) { delete states.shrink; return; }
-    } else if (dt > 0) {
+    if (dt > 0) {
       st.rot += dt * 0.5;
+      if (st.phase === 'inflate') {
+        // минимум достигнут: шарик плавно надувается обратно, полёт не прерывается
+        st.phaseT += dt;
+        const k = clamp(st.phaseT / 1.1, 0, 1);
+        const ease = k * k * (3 - 2 * k);
+        st.ball.r = lerp(st.fromR, startR, ease);
+        if (k >= 1) { st.phase = 'shrink'; st.phaseT = 0; }
+      }
       const sub = 3, sdt = dt / sub;
       for (let k = 0; k < sub; k++) {
         stepBall(st.ball, sdt, 760);
@@ -615,12 +651,14 @@
         const res = collideRing(st, st.ball, cx, cy, R, 0, 0, 0.97);
         if (res === 'bounce') {
           st.bounces++;
-          st.ball.r *= 0.945;
           st.ball.hue = (st.ball.hue + 19) % 360;
-          if (st.ball.r < 13) {
-            st.done = 1.4;
-            burst(st, st.ball.x, st.ball.y, st.ball.hue, 90, 620);
-            break;
+          if (st.phase === 'shrink') {
+            st.ball.r *= 0.945;
+            if (st.ball.r < 13) {
+              st.phase = 'inflate'; st.phaseT = 0; st.fromR = st.ball.r;
+              st.cycles++;
+              burst(st, st.ball.x, st.ball.y, st.ball.hue, 90, 620);
+            }
           }
         }
       }
@@ -631,10 +669,11 @@
         hsl(280 + i * 40, 100, 62, 0.35), 8);
     }
     drawRing(ctx, cx, cy, R, 0, 0, 10, rgba(s.color1, 0.95), 20);
-    if (st.done <= 0) drawBall(ctx, st.ball);
+    drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
     const pct = Math.max(0, Math.round(st.ball.r / startR * 100));
-    bigCounter(ctx, cx, y + h - 56, pct + '%', '#ffffff', 52);
+    bigCounter(ctx, cx, cy, pct + '%', 'rgba(255,255,255,0.20)', 130);
+    bigCounter(ctx, cx, y + h - 56, String(st.bounces), '#ffffff', 52);
   }
 
   /* ================= 7. Разрушение сегментов ================= */
@@ -645,9 +684,8 @@
     const SEG = 16;
     const [st, dt] = getState('shatter', w, h, s, t, () => {
       const rand = mulberry(20240);
-      const total = clamp(Math.round(s.count / 2), 5, 60);
       return {
-        rand, total, current: 0, destroyed: 0, done: 0, rot: 0,
+        rand, current: 0, destroyed: 0, rot: 0,
         segs: freshSegs(rand, SEG),
         ball: makeBall(cx - 30, cy - 50, 380, -140, 20 * s.size, 15),
       };
@@ -658,10 +696,7 @@
       return arr;
     }
 
-    if (st.done > 0) {
-      st.done -= dt;
-      if (st.done <= 0) { delete states.shatter; return; }
-    } else if (dt > 0) {
+    if (dt > 0) {
       st.rot += dt * 0.22;
       const sub = 3, sdt = dt / sub;
       for (let k = 0; k < sub; k++) {
@@ -677,11 +712,6 @@
             // дыра: вырвался в следующее кольцо
             burst(st, st.ball.x, st.ball.y, 45, 40, 500);
             st.current++;
-            if (st.current >= st.total) {
-              st.done = 1.6;
-              burst(st, cx, cy, 45, 140, 740);
-              break;
-            }
             st.segs = freshSegs(st.rand, SEG);
             const target = R0 - st.ball.r - 8;
             st.ball.x = cx + dx / dist * target;
@@ -705,7 +735,6 @@
 
     // внешние кольца (следующие уровни)
     for (let lvl = 4; lvl >= 1; lvl--) {
-      if (st.current + lvl >= st.total) continue;
       const R = R0 + lvl * 24;
       for (let i = 0; i < SEG; i++) {
         const a0 = st.rot * (lvl % 2 ? -0.7 : 0.7) + i / SEG * TAU;
@@ -734,8 +763,7 @@
     }
     drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
-    bigCounter(ctx, cx, y + h - 56,
-      `${Math.min(st.current + 1, st.total)}/${st.total}`, '#ffffff', 50);
+    bigCounter(ctx, cx, y + h - 56, String(st.current + 1), '#ffffff', 50);
   }
 
   /* ================= 8. Сжимающееся кольцо ================= */
@@ -744,7 +772,7 @@
     const cx = x + w / 2, cy = y + h * 0.52;
     const Rmax = Math.min(w, h) * 0.37;
     const [st, dt] = getState('shrinkRing', w, h, s, t, () => ({
-      rand: mulberry(8080), score: 0, roundT: 0, gap: -Math.PI / 2, flash: 0, flashHue: 130,
+      rand: mulberry(8080), score: 0, rounds: 0, roundT: 0, gap: -Math.PI / 2, flash: 0, flashHue: 130,
       ball: makeBall(cx - 70, cy - 90, 360, -100, 20 * s.size, 190),
     }));
     const roundDur = clamp(16 - s.count * 0.12, 7, 15); // секунд на раунд
@@ -765,17 +793,16 @@
         const res = collideRing(st, st.ball, cx, cy, R, st.gap, gapHalf, 0.96);
         if (res === 'escape') { escaped = true; break; }
       }
-      if (escaped) {
-        st.score++;
-        st.flash = 1; st.flashHue = 130;
-        burst(st, st.ball.x, st.ball.y, 130, 70, 600);
+      if (escaped || R <= st.ball.r * 2.3 || k >= 1) {
+        // раунд завершён — сразу следующий, без паузы и финального кадра
+        if (escaped) st.score++;
+        st.rounds++;
+        st.flash = 1; st.flashHue = escaped ? 130 : 0;
+        burst(st, escaped ? st.ball.x : cx, escaped ? st.ball.y : cy,
+          escaped ? 130 : 0, 70, 600);
         st.roundT = 0;
         st.ball = makeBall(cx - 70, cy - 90, 360, -100, 20 * s.size, (st.ball.hue + 60) % 360);
-      } else if (R <= st.ball.r * 2.3 || k >= 1) {
-        st.flash = 1; st.flashHue = 0;
-        burst(st, cx, cy, 0, 80, 620);
-        st.roundT = 0;
-        st.ball = makeBall(cx - 70, cy - 90, 360, -100, 20 * s.size, (st.ball.hue + 60) % 360);
+        st.ball.alpha = 0; // новый шарик мягко проявляется
       }
     }
 
@@ -792,7 +819,7 @@
       ctx.fillRect(x, y, w, h);
       ctx.restore();
     }
-    bigCounter(ctx, cx, y + h - 56, String(st.score), '#ffffff', 58);
+    bigCounter(ctx, cx, y + h - 56, String(st.rounds), '#ffffff', 58);
   }
 
   /* ================= 9. Паутина линий ================= */
@@ -820,6 +847,13 @@
         if (st.ball.y + st.ball.r > ay + ah) { st.ball.y = ay + ah - st.ball.r; st.ball.vy = -Math.abs(st.ball.vy); hit = true; }
         if (hit) {
           st.bounces++;
+          if (st.bounces % 90 === 0) {
+            // лёгкий поворот траектории: узор никогда не повторяется дословно
+            const va = Math.atan2(st.ball.vy, st.ball.vx) + 0.37;
+            const sp = Math.hypot(st.ball.vx, st.ball.vy);
+            st.ball.vx = Math.cos(va) * sp;
+            st.ball.vy = Math.sin(va) * sp;
+          }
           st.ball.squash = 1;
           st.ball.hue = (st.ball.hue + 23) % 360;
           st.points.push({ x: st.ball.x, y: st.ball.y, hue: st.ball.hue });
@@ -881,15 +915,12 @@
         }
       }
       return {
-        rand, cells: new Map(), total, done: 0,
+        rand, cells: new Map(), total, cycles: 0, dissolving: false,
         ball: makeBall(cx - 90, cy - 110, 420, -60, 21 * s.size, 0),
       };
     });
 
-    if (st.done > 0) {
-      st.done -= dt;
-      if (st.done <= 0) { delete states.paint; return; }
-    } else if (dt > 0) {
+    if (dt > 0) {
       const sub = 3, sdt = dt / sub;
       for (let k = 0; k < sub; k++) {
         stepBall(st.ball, sdt, 700);
@@ -907,9 +938,19 @@
           }
         }
       }
-      if (st.cells.size / st.total > 0.93) {
-        st.done = 1.7;
-        burst(st, cx, cy, 300, 140, 720);
+      // круг закрашен — старые клетки мягко растворяются, шарик красит заново
+      if (!st.dissolving && st.cells.size / st.total > 0.93) {
+        st.dissolving = true;
+        st.cycles++;
+        burst(st, cx, cy, 300, 110, 680);
+      }
+      if (st.dissolving) {
+        let n = Math.ceil(st.total * dt * 0.55);
+        for (const key of st.cells.keys()) {
+          if (n-- <= 0) break;
+          st.cells.delete(key);
+        }
+        if (st.cells.size / st.total < 0.3) st.dissolving = false;
       }
     }
 
@@ -925,7 +966,7 @@
     });
     ctx.restore();
     drawRing(ctx, cx, cy, R, 0, 0, 10, 'rgba(255,255,255,0.92)', 20);
-    if (st.done <= 0) drawBall(ctx, st.ball);
+    drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
     const pct = Math.min(100, Math.round(st.cells.size / st.total * 100));
     bigCounter(ctx, cx, y + h - 56, pct + '%', '#ffffff', 66);
