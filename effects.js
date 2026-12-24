@@ -76,23 +76,6 @@
     }
   }
 
-  function hookText(ctx, x, y, w, text, sub, s) {
-    ctx.save();
-    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
-    ctx.font = '900 54px Arial, sans-serif';
-    ctx.shadowColor = 'rgba(0,0,0,0.9)'; ctx.shadowBlur = 12;
-    ctx.lineWidth = 8; ctx.strokeStyle = 'rgba(0,0,0,0.75)';
-    ctx.strokeText(text, x + w / 2, y + 18);
-    ctx.fillStyle = '#ffffff';
-    ctx.fillText(text, x + w / 2, y + 18);
-    if (sub) {
-      ctx.font = '800 40px Arial, sans-serif';
-      ctx.fillStyle = s.color2;
-      ctx.strokeText(sub, x + w / 2, y + 82);
-      ctx.fillText(sub, x + w / 2, y + 82);
-    }
-    ctx.restore();
-  }
 
   function bigCounter(ctx, cx, cy, text, color, size) {
     ctx.save();
@@ -312,8 +295,7 @@
     }
     drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
-    hookText(ctx, x, y, w, st.done > 0 ? 'ВЫРВАЛСЯ! 🎉' : 'ВЫРВЕТСЯ?', null, s);
-    bigCounter(ctx, cx, y + h - 62, `КОЛЕЦ: ${st.escaped}/${st.total}`, '#ffffff', 58);
+    bigCounter(ctx, cx, y + h - 62, `${st.escaped}/${st.total}`, '#ffffff', 58);
   }
 
   /* ================= 2. Удвоение ×2 на кольце ================= */
@@ -384,12 +366,11 @@
     ctx.stroke();
     ctx.restore();
     const gx = cx + Math.cos(st.gate) * (R + 44), gy = cy + Math.sin(st.gate) * (R + 44);
-    bigCounter(ctx, clamp(gx, x + 70, x + w - 70), clamp(gy, y + 60, y + h - 40), '×2', '#22ff88', 62);
+    bigCounter(ctx, clamp(gx, x + 70, x + w - 70), clamp(gy, y + 60, y + h - 40), '2', '#22ff88', 62);
 
     st.balls.forEach((b, i) => drawBall(ctx, b, i < 26));
     drawParts(ctx, st, dt);
-    hookText(ctx, x, y, w, 'ОДИН ШАРИК →', null, s);
-    bigCounter(ctx, cx, y + h - 58, `ШАРИКОВ: ${st.balls.length}`, '#ffffff', 58);
+    bigCounter(ctx, cx, y + h - 58, String(st.balls.length), '#ffffff', 58);
   }
 
   function collidePairs(balls) {
@@ -482,13 +463,12 @@
         ctx.shadowColor = hsl(seg.hue, 100, 60); ctx.shadowBlur = 22;
         ctx.beginPath(); ctx.moveTo(sx + 8, row.y); ctx.lineTo(ex - 8, row.y); ctx.stroke();
         ctx.restore();
-        bigCounter(ctx, (sx + ex) / 2, row.y - 40, '×' + seg.mult, hsl(seg.hue, 100, 68), 52);
+        bigCounter(ctx, (sx + ex) / 2, row.y - 40, String(seg.mult), hsl(seg.hue, 100, 68), 52);
         from = seg.to;
       });
     });
     st.balls.forEach((b, i) => drawBall(ctx, b, i < 20));
     drawParts(ctx, st, dt);
-    hookText(ctx, x, y, w, 'СКОЛЬКО ВЫЙДЕТ?', null, s);
     bigCounter(ctx, x + w / 2, y + 150, String(st.balls.length), '#ffffff', 64);
   }
 
@@ -562,8 +542,7 @@
     ctx.restore();
     st.balls.forEach((b, i) => drawBall(ctx, b, i < 30));
     drawParts(ctx, st, dt);
-    hookText(ctx, x, y, w, 'СТОЛКНОВЕНИЕ = +1', null, s);
-    bigCounter(ctx, x + w / 2, y + h - 52, `ШАРИКОВ: ${st.balls.length} · УДАРОВ: ${st.hits}`, '#ffffff', 50);
+    bigCounter(ctx, x + w / 2, y + h - 52, String(st.balls.length), '#ffffff', 50);
   }
 
   function roundRectPath(ctx, px, py, pw, ph, r) {
@@ -611,8 +590,7 @@
     bigCounter(ctx, cx, cy, pct + '%', 'rgba(255,255,255,0.20)', 150);
     if (st.done <= 0) drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
-    hookText(ctx, x, y, w, 'РАСТЁТ С КАЖДЫМ УДАРОМ', null, s);
-    bigCounter(ctx, cx, y + h - 56, `УДАРОВ: ${st.bounces}`, '#ffffff', 56);
+    bigCounter(ctx, cx, y + h - 56, String(st.bounces), '#ffffff', 56);
   }
 
   /* ================= 6. Уменьшающийся шарик ================= */
@@ -656,8 +634,7 @@
     if (st.done <= 0) drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
     const pct = Math.max(0, Math.round(st.ball.r / startR * 100));
-    hookText(ctx, x, y, w, 'УМЕНЬШАЕТСЯ…', null, s);
-    bigCounter(ctx, cx, y + h - 56, `РАЗМЕР: ${pct}% · УДАРОВ: ${st.bounces}`, '#ffffff', 52);
+    bigCounter(ctx, cx, y + h - 56, pct + '%', '#ffffff', 52);
   }
 
   /* ================= 7. Разрушение сегментов ================= */
@@ -757,9 +734,8 @@
     }
     drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
-    hookText(ctx, x, y, w, st.done > 0 ? 'ВСЁ РАЗБИЛ! 💥' : 'ПРОБЬЁТ СТЕНУ?', null, s);
     bigCounter(ctx, cx, y + h - 56,
-      `КОЛЬЦО: ${Math.min(st.current + 1, st.total)}/${st.total} · РАЗБИТО: ${st.destroyed}`, '#ffffff', 50);
+      `${Math.min(st.current + 1, st.total)}/${st.total}`, '#ffffff', 50);
   }
 
   /* ================= 8. Сжимающееся кольцо ================= */
@@ -807,9 +783,6 @@
     const gapHalf = Math.atan2(st.ball.r * 1.7, Math.max(R, 40));
     drawRing(ctx, cx, cy, R, st.gap, gapHalf, 13,
       hsl(lerp(190, 0, k), 100, 60), 26);
-    // стрелка к прорези
-    const gx = cx + Math.cos(st.gap) * (R + 40), gy = cy + Math.sin(st.gap) * (R + 40);
-    bigCounter(ctx, clamp(gx, x + 60, x + w - 60), clamp(gy, y + 70, y + h - 50), '⬆', '#22ff88', 54);
     drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
     if (st.flash > 0) {
@@ -819,8 +792,7 @@
       ctx.fillRect(x, y, w, h);
       ctx.restore();
     }
-    hookText(ctx, x, y, w, 'УСПЕЕТ ВЫЙТИ?', null, s);
-    bigCounter(ctx, cx, y + h - 56, `СЧЁТ: ${st.score}`, '#ffffff', 58);
+    bigCounter(ctx, cx, y + h - 56, String(st.score), '#ffffff', 58);
   }
 
   /* ================= 9. Паутина линий ================= */
@@ -891,8 +863,7 @@
     });
     drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
-    hookText(ctx, x, y, w, 'РИСУЕТ ПАУТИНУ', null, s);
-    bigCounter(ctx, x + w / 2, y + h - 52, `ОТСКОКОВ: ${st.bounces}`, '#ffffff', 54);
+    bigCounter(ctx, x + w / 2, y + h - 52, String(st.bounces), '#ffffff', 54);
   }
 
   /* ================= 10. Радужное закрашивание ================= */
@@ -957,7 +928,6 @@
     if (st.done <= 0) drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
     const pct = Math.min(100, Math.round(st.cells.size / st.total * 100));
-    hookText(ctx, x, y, w, st.done > 0 ? 'ЗАКРАСИЛ ВСЁ! 🎨' : 'ЗАКРАСИТ КРУГ?', null, s);
     bigCounter(ctx, cx, y + h - 56, pct + '%', '#ffffff', 66);
   }
 
@@ -1023,7 +993,7 @@
     }
     ctx.restore();
     // ворота-множители на треке
-    [[0.25, '×2', 90], [0.5, '×5', 180], [0.75, '×10', 270]].forEach(([p, label, hue]) => {
+    [[0.25, '2', 90], [0.5, '5', 180], [0.75, '10', 270]].forEach(([p, label, hue]) => {
       const [gx, gy] = pos(p);
       ctx.save();
       ctx.beginPath(); ctx.arc(gx, gy, 34, 0, TAU);
@@ -1044,8 +1014,7 @@
 
     st.balls.forEach(b => drawBall(ctx, b));
     drawParts(ctx, st, dt);
-    hookText(ctx, x, y, w, 'ДО ЦЕНТРА!', null, s);
-    bigCounter(ctx, cx, y + h - 56, `КРУГОВ: ${st.laps}`, '#ffffff', 56);
+    bigCounter(ctx, cx, y + h - 56, String(st.laps), '#ffffff', 56);
   }
 
   /* ================= 12. Плинко ================= */
@@ -1133,12 +1102,11 @@
       roundRectPath(ctx, bx + 5, y + h - 100, binW - 10, 82, 16);
       ctx.fill();
       ctx.restore();
-      bigCounter(ctx, bx + binW / 2, y + h - 59, '×' + mult, '#ffffff', 46);
+      bigCounter(ctx, bx + binW / 2, y + h - 59, String(mult), '#ffffff', 46);
     });
     st.balls.forEach((b, i) => drawBall(ctx, b, i < 16));
     drawParts(ctx, st, dt);
-    hookText(ctx, x, y, w, 'КУДА УПАДЁТ?', null, s);
-    bigCounter(ctx, x + w / 2, y + 150, `СЧЁТ: ${st.score}`, '#ffffff', 56);
+    bigCounter(ctx, x + w / 2, y + 150, String(st.score), '#ffffff', 56);
   }
 
   window.FX = {
