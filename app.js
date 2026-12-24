@@ -11,7 +11,7 @@
     current: -1,
     playing: false,
     effectOn: true,
-    effect: 'balls',
+    effect: 'ring-escape',
     zoneH: 40, count: 40, speed: 1, size: 1, zoneAlpha: 100,
     color1: '#ff3b7a', color2: '#22d3ee', fxBg: '#0b1020',
     bgMode: 'blur', bgColor: '#111827',
@@ -37,11 +37,12 @@
     ['#14b8a6', '#f472b6', '#04202b'],
   ];
   const TEMPLATES = [
-    { name: '🟠 Классика', sub: 'шарики снизу', apply: { effect: 'balls', effectOn: true, zoneH: 40, count: 40, speed: 1, size: 1, palette: 0 } },
-    { name: '🌀 Гипноз', sub: 'спираль', apply: { effect: 'spiral', effectOn: true, zoneH: 40, count: 60, speed: 0.9, size: 1.1, palette: 3 } },
-    { name: '🎹 Лестница', sub: 'шарик и ноты', apply: { effect: 'stairs', effectOn: true, zoneH: 40, count: 50, speed: 1, size: 1, palette: 1 } },
-    { name: '🌊 Релакс', sub: 'жидкость', apply: { effect: 'waves', effectOn: true, zoneH: 40, count: 48, speed: 0.8, size: 1, palette: 4 } },
-    { name: '🔪 Слайсер', sub: 'нож и фрукты', apply: { effect: 'slicer', effectOn: true, zoneH: 40, count: 40, speed: 1, size: 1, palette: 5 } },
+    { name: '⭕ Побег', sub: '100 колец', apply: { effect: 'ring-escape', effectOn: true, zoneH: 40, count: 100, speed: 1, size: 1, palette: 0 } },
+    { name: '🫧 Удвоение', sub: 'один → сотни', apply: { effect: 'doubler', effectOn: true, zoneH: 40, count: 50, speed: 1, size: 1, palette: 2 } },
+    { name: '🚪 Ворота ×10', sub: 'поток шариков', apply: { effect: 'gates', effectOn: true, zoneH: 40, count: 60, speed: 1, size: 1, palette: 3 } },
+    { name: '💥 Столкновения', sub: 'каскад шариков', apply: { effect: 'collision', effectOn: true, zoneH: 40, count: 45, speed: 1, size: 1, palette: 1 } },
+    { name: '🧩 Разрушение', sub: 'пробей стену', apply: { effect: 'shatter', effectOn: true, zoneH: 40, count: 40, speed: 1, size: 1, palette: 5 } },
+    { name: '🎨 Закрашивание', sub: 'радужный след', apply: { effect: 'paint', effectOn: true, zoneH: 40, count: 40, speed: 1, size: 1, palette: 4 } },
     { name: '🚫 Без залипалки', sub: 'видео на весь экран', apply: { effectOn: false } },
   ];
 
@@ -73,6 +74,8 @@
   function applySettings(o) {
     if (!o) return;
     SETTING_KEYS.forEach(k => { if (o[k] !== undefined) state[k] = o[k]; });
+    // старые пресеты могли ссылаться на удалённые эффекты
+    if (!window.FX.list.some(f => f.id === state.effect)) state.effect = 'ring-escape';
     if (o.expFps) $('expFps').value = o.expFps;
     if (o.expBitrate) $('expBitrate').value = o.expBitrate;
     if (o.expFormat) $('expFormat').value = o.expFormat;
