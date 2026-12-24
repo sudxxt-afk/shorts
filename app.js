@@ -1,0 +1,805 @@
+/* Shorts Залипалки — редактор. Всё локально, экспорт из браузера. */
+(function () {
+  'use strict';
+  const W = 1080, H = 1920;
+  const $ = id => document.getElementById(id);
+  const canvas = $('canvas'), ctx = canvas.getContext('2d');
+  const video = $('srcVideo');
+
+  const state = {
+    queue: [],          // {file, url, name, status}
+    current: -1,
+    playing: false,
+    effectOn: true,
+    effect: 'balls',
+    zoneH: 40, count: 40, speed: 1, size: 1, zoneAlpha: 100,
+    color1: '#ff3b7a', color2: '#22d3ee', fxBg: '#0b1020',
+    bgMode: 'blur', bgColor: '#111827',
+    vidScale: 100, vidX: 0, vidY: 0, fitMode: 'fit',
+    trimStart: 0, trimEnd: 0, // 0 = до конца
+    title: '', titleSize: 72, titleColor: '#ffffff', titleBg: '#000000', titleBgOn: true,
+    watermark: '',
+    safeZones: false,
+    banners: [],        // {id,name,kind,el,url,x,y,w,opacity,start,end}
+    exporting: false,
+  };
+  let bannerSeq = 1;
+  let selectedBanner = null;
+
+  const PALETTES = [
+    ['#ff3b7a', '#22d3ee', '#0b1020'],
+    ['#f59e0b', '#ef4444', '#1a0b2e'],
+    ['#22c55e', '#a3e635', '#06281a'],
+    ['#8b5cf6', '#ec4899', '#160b2e'],
+    ['#38bdf8', '#818cf8', '#081226'],
+    ['#facc15', '#fb923c', '#241203'],
+    ['#ffffff', '#94a3b8', '#0f172a'],
+    ['#14b8a6', '#f472b6', '#04202b'],
+  ];
+  const TEMPLATES = [
+    { name: '🟠 Классика', sub: 'шарики снизу', apply: { effect: 'balls', effectOn: true, zoneH: 40, count: 40, speed: 1, size: 1, palette: 0 } },
+    { name: '🌀 Гипноз', sub: 'спираль', apply: { effect: 'spiral', effectOn: true, zoneH: 40, count: 60, speed: 0.9, size: 1.1, palette: 3 } },
+    { name: '🎹 Лестница', sub: 'шарик и ноты', apply: { effect: 'stairs', effectOn: true, zoneH: 40, count: 50, speed: 1, size: 1, palette: 1 } },
+    { name: '🌊 Релакс', sub: 'жидкость', apply: { effect: 'waves', effectOn: true, zoneH: 40, count: 48, speed: 0.8, size: 1, palette: 4 } },
+    { name: '🔪 Слайсер', sub: 'нож и фрукты', apply: { effect: 'slicer', effectOn: true, zoneH: 40, count: 40, speed: 1, size: 1, palette: 5 } },
+    { name: '🚫 Без залипалки', sub: 'видео на весь экран', apply: { effectOn: false } },
+  ];
+
+  /* ---------- утилиты ---------- */
+  function toast(msg, ms) {
+    const el = $('toast');
+    el.textContent = msg; el.hidden = false;
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => { el.hidden = true; }, ms || 3400);
+  }
+  function fmt(n) { return (Math.round(n * 10) / 10).toFixed(1); }
+  function duration() { return isFinite(video.duration) ? video.duration : 0; }
+  function trimEndEff() { return state.trimEnd > 0 ? state.trimEnd : duration(); }
+  function progress() {
+    const a = state.trimStart, b = trimEndEff();
+    if (b <= a) return 0;
+    return Math.max(0, Math.min(1, (video.currentTime - a) / (b - a)));
+  }
+
+  /* ---------- настройки: сохранение ---------- */
+  const SETTING_KEYS = ['effectOn','effect','zoneH','count','speed','size','zoneAlpha','color1','color2','fxBg',
+    'bgMode','bgColor','vidScale','vidX','vidY','fitMode','title','titleSize','titleColor','titleBg','titleBgOn','watermark'];
+  function collectSettings() {
+    const o = {};
+    SETTING_KEYS.forEach(k => { o[k] = state[k]; });
+    o.expFps = $('expFps').value; o.expBitrate = $('expBitrate').value; o.expFormat = $('expFormat').value;
+    return o;
+  }
+  function applySettings(o) {
+    if (!o) return;
+    SETTING_KEYS.forEach(k => { if (o[k] !== undefined) state[k] = o[k]; });
+    if (o.expFps) $('expFps').value = o.expFps;
+    if (o.expBitrate) $('expBitrate').value = o.expBitrate;
+    if (o.expFormat) $('expFormat').value = o.expFormat;
+    syncUIFromState();
+  }
+  let saveTimer = null;
+  function autosave() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      try { localStorage.setItem('shorts-settings', JSON.stringify(collectSettings())); } catch (e) {}
+    }, 300);
+  }
+
+  /* ---------- UI: эффекты, палитры, шаблоны ---------- */
+  function buildEffectsGrid() {
+    const grid = $('effectsGrid');
+    grid.innerHTML = '';
+    window.FX.list.forEach(fx => {
+      const b = document.createElement('button');
+      b.className = 'fx-btn' + (state.effect === fx.id && state.effectOn ? ' active' : '');
+      b.innerHTML = `<span class="ico">${fx.icon}</span>${fx.name}`;
+      b.onclick = () => {
+        state.effect = fx.id; state.effectOn = true;
+        $('effectOn').checked = true;
+        buildEffectsGrid(); autosave();
+      };
+      grid.appendChild(b);
+    });
+  }
+  function buildPalettes() {
+    const wrap = $('palettes');
+    wrap.innerHTML = '';
+    PALETTES.forEach(p => {
+      const d = document.createElement('div');
+      d.className = 'palette';
+      d.style.background = `linear-gradient(90deg, ${p[0]} 0 40%, ${p[1]} 40% 75%, ${p[2]} 75%)`;
+      d.title = 'Палитра';
+      d.onclick = () => {
+        state.color1 = p[0]; state.color2 = p[1]; state.fxBg = p[2];
+        $('fxColor1').value = p[0]; $('fxColor2').value = p[1]; $('fxBg').value = p[2];
+        autosave();
+      };
+      wrap.appendChild(d);
+    });
+  }
+  function buildTemplates() {
+    const wrap = $('templates');
+    wrap.innerHTML = '';
+    TEMPLATES.forEach(t => {
+      const b = document.createElement('button');
+      b.className = 'template-btn';
+      b.innerHTML = `${t.name}<small>${t.sub}</small>`;
+      b.onclick = () => {
+        const a = t.apply;
+        if (a.effect) state.effect = a.effect;
+        state.effectOn = a.effectOn !== false;
+        if (a.zoneH) state.zoneH = a.zoneH;
+        if (a.count) state.count = a.count;
+        if (a.speed) state.speed = a.speed;
+        if (a.size) state.size = a.size;
+        if (a.palette !== undefined) {
+          const p = PALETTES[a.palette];
+          state.color1 = p[0]; state.color2 = p[1]; state.fxBg = p[2];
+        }
+        syncUIFromState(); autosave();
+        toast('Шаблон применён: ' + t.name);
+      };
+      wrap.appendChild(b);
+    });
+  }
+
+  function syncUIFromState() {
+    $('effectOn').checked = state.effectOn;
+    $('zoneH').value = state.zoneH; $('zoneVal').textContent = state.zoneH + '%';
+    $('fxCount').value = state.count; $('countVal').textContent = state.count;
+    $('fxSpeed').value = state.speed * 100; $('speedVal').textContent = state.speed.toFixed(1) + '×';
+    $('fxSize').value = state.size * 100; $('sizeVal').textContent = state.size.toFixed(1) + '×';
+    $('zoneAlpha').value = state.zoneAlpha; $('zoneAlphaVal').textContent = state.zoneAlpha + '%';
+    $('fxColor1').value = state.color1; $('fxColor2').value = state.color2; $('fxBg').value = state.fxBg;
+    $('bgMode').value = state.bgMode; $('bgColor').value = state.bgColor;
+    $('bgColorRow').hidden = state.bgMode !== 'color';
+    $('vidScale').value = state.vidScale; $('scaleVal').textContent = state.vidScale + '%';
+    $('vidX').value = state.vidX; $('vidY').value = state.vidY;
+    $('titleText').value = state.title;
+    $('titleSize').value = state.titleSize; $('titleSizeVal').textContent = state.titleSize;
+    $('titleColor').value = state.titleColor; $('titleBg').value = state.titleBg;
+    $('titleBgOn').checked = state.titleBgOn;
+    $('watermark').value = state.watermark;
+    buildEffectsGrid();
+  }
+
+  /* ---------- видео: очередь ---------- */
+  function addVideos(files) {
+    const vids = [...files].filter(f => f.type.startsWith('video/') || /\.(mp4|webm|mov|mkv|avi)$/i.test(f.name));
+    if (!vids.length) { toast('Нужен видеофайл'); return; }
+    vids.forEach(f => state.queue.push({ file: f, url: URL.createObjectURL(f), name: f.name, status: 'в очереди' }));
+    renderQueue();
+    if (state.current < 0) loadVideo(state.queue.length - vids.length);
+    else toast('Добавлено в очередь: ' + vids.length);
+    updateExportButtons();
+  }
+  function renderQueue() {
+    const wrap = $('queueList');
+    wrap.innerHTML = '';
+    state.queue.forEach((q, i) => {
+      const d = document.createElement('div');
+      d.className = 'queue-item' + (i === state.current ? ' active' : '');
+      d.innerHTML = `<span>${i === state.current ? '▶' : '🎞'}</span><span class="nm"></span><span class="st">${q.status}</span><button title="Убрать">✕</button>`;
+      d.querySelector('.nm').textContent = q.name;
+      d.onclick = e => { if (e.target.tagName !== 'BUTTON') loadVideo(i); };
+      d.querySelector('button').onclick = () => {
+        URL.revokeObjectURL(q.url);
+        state.queue.splice(i, 1);
+        if (state.current === i) { state.current = -1; video.removeAttribute('src'); video.load(); $('emptyHint').style.display = 'flex'; }
+        else if (state.current > i) state.current--;
+        renderQueue(); updateExportButtons();
+      };
+      wrap.appendChild(d);
+    });
+  }
+  function loadVideo(i) {
+    if (!state.queue[i]) return;
+    state.current = i;
+    state.queue[i].status = 'открыто';
+    video.src = state.queue[i].url;
+    video.loop = false;
+    $('emptyHint').style.display = 'none';
+    renderQueue();
+    video.onloadedmetadata = () => {
+      const d = duration();
+      state.trimStart = 0; state.trimEnd = 0;
+      $('trimStart').max = d; $('trimStart').value = 0; $('trimStartNum').value = 0;
+      $('trimEnd').max = d; $('trimEnd').value = d; $('trimEndNum').value = fmt(d);
+      $('seek').max = d; $('seek').disabled = false;
+      $('timeDur').textContent = fmt(d);
+      $('stageInfo').textContent = `${state.queue[i].name} · ${video.videoWidth}×${video.videoHeight} · ${fmt(d)} сек`;
+      updateTrimLabel();
+      video.currentTime = 0.01;
+      playVideo();
+    };
+    updateExportButtons();
+  }
+  function updateExportButtons() {
+    const has = state.current >= 0;
+    $('btnExport').disabled = !has || state.exporting;
+    $('btnExport2').disabled = !has || state.exporting;
+    $('btnExportAll').disabled = !state.queue.length || state.exporting;
+    $('btnPlay').disabled = !has;
+    $('btnMute').disabled = !has;
+  }
+  function playVideo() {
+    if (state.current < 0) return;
+    if (video.currentTime < state.trimStart || video.currentTime >= trimEndEff() - 0.05) {
+      video.currentTime = state.trimStart;
+    }
+    video.play().catch(() => {});
+    state.playing = true;
+    $('btnPlay').textContent = '⏸ Пауза';
+  }
+  function pauseVideo() {
+    video.pause();
+    state.playing = false;
+    $('btnPlay').textContent = '▶ Играть';
+  }
+
+  /* ---------- баннеры ---------- */
+  function addBanners(files) {
+    [...files].forEach(f => {
+      const url = URL.createObjectURL(f);
+      const isVideo = f.type.startsWith('video/');
+      let el;
+      if (isVideo) {
+        el = document.createElement('video');
+        el.src = url; el.loop = true; el.muted = true; el.playsInline = true;
+        el.play().catch(() => {});
+      } else {
+        el = new Image();
+        el.src = url;
+      }
+      const b = {
+        id: bannerSeq++, name: f.name, kind: isVideo ? 'video' : 'image', el, url,
+        x: W / 2, y: 300, w: 640, opacity: 100, start: 0, end: 0, // end 0 = до конца
+      };
+      state.banners.push(b);
+      selectedBanner = b.id;
+    });
+    renderBanners();
+    if (files.length) toast('Баннер добавлен. Таскай его мышью по предпросмотру');
+  }
+  function bannerH(b) {
+    const nw = b.kind === 'video' ? (b.el.videoWidth || 16) : (b.el.naturalWidth || 16);
+    const nh = b.kind === 'video' ? (b.el.videoHeight || 9) : (b.el.naturalHeight || 9);
+    return b.w * nh / nw;
+  }
+  function renderBanners() {
+    const wrap = $('bannerList');
+    wrap.innerHTML = '';
+    if (!state.banners.length) {
+      wrap.innerHTML = '<p class="hint">Пока пусто. Скинешь баннеры — добавишь сюда, анимация подхватится сама.</p>';
+      return;
+    }
+    state.banners.forEach(b => {
+      const d = document.createElement('div');
+      d.className = 'banner-item' + (b.id === selectedBanner ? ' selected' : '');
+      const thumb = b.kind === 'video'
+        ? `<video src="${b.url}" muted loop autoplay playsinline></video>`
+        : `<img src="${b.url}" alt="">`;
+      d.innerHTML = `
+        <div class="banner-head">${thumb}<span class="nm"></span><button title="Удалить">✕</button></div>
+        <div class="pos-btns">
+          <button data-pos="top">Сверху</button><button data-pos="bottom">Снизу</button>
+          <button data-pos="tl">↖ угол</button><button data-pos="tr">↗ угол</button>
+          <button data-pos="bl">↙ угол</button><button data-pos="br">↘ угол</button>
+          <button data-pos="center">Центр</button>
+        </div>
+        <label>Размер <b class="wv">${b.w}</b> px<input type="range" class="w" min="120" max="1080" value="${b.w}"></label>
+        <label>Прозрачность <b class="ov">${b.opacity}%</b><input type="range" class="o" min="10" max="100" value="${b.opacity}"></label>
+        <div class="grid2">
+          <label>Появляется, сек<input type="number" class="st" min="0" step="0.5" value="${b.start}"></label>
+          <label>Исчезает, сек (0=до конца)<input type="number" class="en" min="0" step="0.5" value="${b.end}"></label>
+        </div>`;
+      d.querySelector('.nm').textContent = b.name;
+      d.onclick = () => { selectedBanner = b.id; renderBanners(); };
+      d.querySelector('.banner-head button').onclick = e => {
+        e.stopPropagation();
+        URL.revokeObjectURL(b.url);
+        state.banners = state.banners.filter(x => x.id !== b.id);
+        renderBanners();
+      };
+      d.querySelectorAll('[data-pos]').forEach(btn => {
+        btn.onclick = e => {
+          e.stopPropagation();
+          const h = bannerH(b), m = 36;
+          const pos = btn.dataset.pos;
+          if (pos === 'top') { b.x = W / 2; b.y = h / 2 + m; }
+          if (pos === 'bottom') { b.x = W / 2; b.y = H - h / 2 - m; }
+          if (pos === 'tl') { b.x = b.w / 2 + m; b.y = h / 2 + m; }
+          if (pos === 'tr') { b.x = W - b.w / 2 - m; b.y = h / 2 + m; }
+          if (pos === 'bl') { b.x = b.w / 2 + m; b.y = H - h / 2 - m; }
+          if (pos === 'br') { b.x = W - b.w / 2 - m; b.y = H - h / 2 - m; }
+          if (pos === 'center') { b.x = W / 2; b.y = H / 2; }
+        };
+      });
+      const wIn = d.querySelector('.w'), oIn = d.querySelector('.o');
+      wIn.oninput = () => { b.w = +wIn.value; d.querySelector('.wv').textContent = b.w; };
+      oIn.oninput = () => { b.opacity = +oIn.value; d.querySelector('.ov').textContent = b.opacity + '%'; };
+      d.querySelector('.st').onchange = e => { b.start = Math.max(0, +e.target.value || 0); };
+      d.querySelector('.en').onchange = e => { b.end = Math.max(0, +e.target.value || 0); };
+      wrap.appendChild(d);
+    });
+  }
+  // перетаскивание баннера по canvas
+  let drag = null;
+  function canvasPos(e) {
+    const r = canvas.getBoundingClientRect();
+    return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H };
+  }
+  canvas.addEventListener('pointerdown', e => {
+    const p = canvasPos(e);
+    for (let i = state.banners.length - 1; i >= 0; i--) {
+      const b = state.banners[i], h = bannerH(b);
+      if (Math.abs(p.x - b.x) <= b.w / 2 && Math.abs(p.y - b.y) <= h / 2) {
+        drag = { b, dx: p.x - b.x, dy: p.y - b.y };
+        selectedBanner = b.id;
+        canvas.setPointerCapture(e.pointerId);
+        renderBanners();
+        return;
+      }
+    }
+  });
+  canvas.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const p = canvasPos(e);
+    drag.b.x = Math.max(0, Math.min(W, p.x - drag.dx));
+    drag.b.y = Math.max(0, Math.min(H, p.y - drag.dy));
+  });
+  canvas.addEventListener('pointerup', () => { drag = null; });
+
+  /* ---------- отрисовка кадра ---------- */
+  let fxTime = 0, lastTs = performance.now();
+  function drawFrame(forExport) {
+    const zonePx = state.effectOn ? Math.round(H * state.zoneH / 100) : 0;
+    const vidH = H - zonePx;
+    // фон
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, H);
+    const hasVideo = state.current >= 0 && video.videoWidth > 0;
+    if (hasVideo) {
+      if (state.bgMode === 'blur') {
+        ctx.save();
+        ctx.filter = 'blur(46px) brightness(0.62) saturate(1.25)';
+        drawCover(video, 0, 0, W, vidH, 1.18);
+        ctx.restore();
+      } else if (state.bgMode === 'color') {
+        ctx.fillStyle = state.bgColor;
+        ctx.fillRect(0, 0, W, vidH);
+      }
+      // само видео
+      const vw = video.videoWidth, vh = video.videoHeight;
+      let dw, dh;
+      if (state.fitMode === 'fill') {
+        const k = Math.max(W / vw, vidH / vh);
+        dw = vw * k; dh = vh * k;
+      } else {
+        const k = Math.min(W / vw, vidH / vh);
+        dw = vw * k; dh = vh * k;
+      }
+      dw *= state.vidScale / 100; dh *= state.vidScale / 100;
+      const dx = (W - dw) / 2 + state.vidX;
+      const dy = (vidH - dh) / 2 + state.vidY;
+      ctx.save();
+      ctx.beginPath(); ctx.rect(0, 0, W, vidH); ctx.clip();
+      ctx.drawImage(video, dx, dy, dw, dh);
+      ctx.restore();
+    } else {
+      const g = ctx.createLinearGradient(0, 0, 0, H);
+      g.addColorStop(0, '#16204a'); g.addColorStop(1, '#0b0e17');
+      ctx.fillStyle = g; ctx.fillRect(0, 0, W, vidH);
+    }
+    // залипалка снизу
+    if (state.effectOn && zonePx > 0) {
+      ctx.save();
+      ctx.globalAlpha = state.zoneAlpha / 100;
+      window.FX.draw(state.effect, ctx, 0, vidH, W, zonePx, fxTime, {
+        count: state.count, speed: state.speed, size: state.size,
+        color1: state.color1, color2: state.color2, bg: state.fxBg,
+      }, progress());
+      ctx.restore();
+      // разделительная линия
+      ctx.fillStyle = state.color1;
+      ctx.fillRect(0, vidH - 3, W, 6);
+    }
+    // баннеры
+    const tNow = video.currentTime - state.trimStart;
+    state.banners.forEach(b => {
+      if (tNow < b.start) return;
+      if (b.end > 0 && tNow > b.end) return;
+      const h = bannerH(b);
+      ctx.save();
+      ctx.globalAlpha = b.opacity / 100;
+      try { ctx.drawImage(b.el, b.x - b.w / 2, b.y - h / 2, b.w, h); } catch (e) {}
+      ctx.restore();
+      if (!forExport && b.id === selectedBanner) {
+        ctx.save();
+        ctx.strokeStyle = '#22d3ee'; ctx.lineWidth = 4; ctx.setLineDash([16, 12]);
+        ctx.strokeRect(b.x - b.w / 2, b.y - h / 2, b.w, h);
+        ctx.restore();
+      }
+    });
+    // заголовок
+    if (state.title.trim()) drawTitle();
+    // водяной знак
+    if (state.watermark.trim()) {
+      ctx.save();
+      ctx.font = '700 44px Arial';
+      ctx.textAlign = 'right';
+      ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 10;
+      ctx.fillStyle = 'rgba(255,255,255,0.92)';
+      const yPos = state.effectOn ? vidH - 34 : H - 210;
+      ctx.fillText(state.watermark.trim(), W - 34, yPos);
+      ctx.restore();
+    }
+    if (state.safeZones && !forExport) drawSafeZones();
+  }
+  function drawCover(src, x, y, w, h, zoom) {
+    const vw = src.videoWidth, vh = src.videoHeight;
+    const k = Math.max(w / vw, h / vh) * (zoom || 1);
+    const dw = vw * k, dh = vh * k;
+    ctx.drawImage(src, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+  }
+  function drawTitle() {
+    const text = state.title.trim();
+    ctx.save();
+    ctx.font = `800 ${state.titleSize}px Arial`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    // перенос по словам, максимум 3 строки
+    const maxW = W - 110;
+    const words = text.split(/\s+/);
+    const lines = [];
+    let line = '';
+    words.forEach(word => {
+      const test = line ? line + ' ' + word : word;
+      if (ctx.measureText(test).width > maxW && line) { lines.push(line); line = word; }
+      else line = test;
+    });
+    if (line) lines.push(line);
+    const shown = lines.slice(0, 3);
+    const lh = state.titleSize * 1.22;
+    const blockH = shown.length * lh;
+    const top = 92;
+    if (state.titleBgOn) {
+      const widest = Math.max(...shown.map(l => ctx.measureText(l).width));
+      ctx.globalAlpha = 0.72;
+      ctx.fillStyle = state.titleBg;
+      roundRectPath((W - widest) / 2 - 36, top - 22, widest + 72, blockH + 44, 28);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    } else {
+      ctx.shadowColor = 'rgba(0,0,0,0.85)'; ctx.shadowBlur = 14;
+    }
+    ctx.fillStyle = state.titleColor;
+    shown.forEach((l, i) => ctx.fillText(l, W / 2, top + lh / 2 + i * lh));
+    ctx.restore();
+  }
+  function roundRectPath(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+  function drawSafeZones() {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(34,211,238,0.9)'; ctx.lineWidth = 4; ctx.setLineDash([22, 16]);
+    ctx.fillStyle = 'rgba(34,211,238,0.10)';
+    // верх: поиск/камера
+    ctx.fillRect(0, 0, W, 190); ctx.strokeRect(0, 0, W, 190);
+    // низ: название, описание, музыка
+    ctx.fillRect(0, H - 430, W - 190, 430); ctx.strokeRect(0, H - 430, W - 190, 430);
+    // правая колонка кнопок
+    ctx.fillStyle = 'rgba(255,59,122,0.12)';
+    ctx.strokeStyle = 'rgba(255,59,122,0.9)';
+    ctx.fillRect(W - 190, H - 1150, 190, 1150); ctx.strokeRect(W - 190, H - 1150, 190, 1150);
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#fff'; ctx.font = '700 38px Arial'; ctx.textAlign = 'center';
+    ctx.fillText('верх YouTube', W / 2, 105);
+    ctx.fillText('название и описание', (W - 190) / 2, H - 200);
+    ctx.save();
+    ctx.translate(W - 95, H - 575); ctx.rotate(-Math.PI / 2);
+    ctx.fillText('кнопки лайк / комменты', 0, 12);
+    ctx.restore();
+    ctx.restore();
+  }
+
+  function loop(ts) {
+    const dt = Math.min(0.05, (ts - lastTs) / 1000);
+    lastTs = ts;
+    fxTime += dt * state.speed;
+    // зацикливание по обрезке в предпросмотре
+    if (!state.exporting && state.playing && duration() && video.currentTime >= trimEndEff() - 0.03) {
+      video.currentTime = state.trimStart;
+    }
+    drawFrame(state.exporting);
+    // синхронизация ползунка
+    if (duration()) {
+      if (document.activeElement !== $('seek')) $('seek').value = video.currentTime;
+      $('timeCur').textContent = fmt(video.currentTime);
+    }
+    requestAnimationFrame(loop);
+  }
+
+  /* ---------- экспорт ---------- */
+  function pickMime() {
+    const want = $('expFormat').value;
+    const mp4 = ['video/mp4;codecs="avc1.640028,mp4a.40.2"', 'video/mp4'];
+    const webm = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+    const supported = list => list.find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
+    if (want === 'mp4') return supported(mp4) || null;
+    if (want === 'webm') return supported(webm) || null;
+    return supported(mp4) || supported(webm) || null;
+  }
+  function updateFormatHint() {
+    const mime = pickMime();
+    const mp4ok = window.MediaRecorder && MediaRecorder.isTypeSupported('video/mp4');
+    $('formatHint').textContent = !window.MediaRecorder
+      ? '⚠ Этот браузер не умеет MediaRecorder. Открой в Chrome или Edge.'
+      : mp4ok
+        ? '✓ Этот браузер умеет писать MP4 напрямую.'
+        : 'ℹ Этот браузер пишет WebM (Chrome на Linux обычно так). YouTube Shorts WebM принимает. Для MP4 открой в Edge или перекодируй ffmpeg.';
+    return mime;
+  }
+  let exportCancel = false;
+  async function exportOne(index) {
+    const q = state.queue[index];
+    if (!q) return false;
+    if (index !== state.current) {
+      loadVideo(index);
+      await new Promise(res => {
+        const check = () => (video.readyState >= 2 && duration()) ? res() : setTimeout(check, 120);
+        check();
+      });
+    }
+    const mime = pickMime();
+    if (!mime) { toast('Браузер не поддерживает запись видео. Нужен Chrome/Edge'); return false; }
+    const fps = +$('expFps').value;
+    const stream = canvas.captureStream(fps);
+    // звук исходника
+    if ($('expAudio').checked) {
+      try {
+        const vs = video.captureStream ? video.captureStream() : video.mozCaptureStream();
+        vs.getAudioTracks().forEach(tr => stream.addTrack(tr));
+      } catch (e) { /* без звука */ }
+    }
+    const rec = new MediaRecorder(stream, {
+      mimeType: mime,
+      videoBitsPerSecond: +$('expBitrate').value,
+      audioBitsPerSecond: 192000,
+    });
+    const chunks = [];
+    rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+    const done = new Promise(res => { rec.onstop = res; });
+
+    state.exporting = true; exportCancel = false;
+    updateExportButtons();
+    $('exportBar').hidden = false;
+    q.status = 'экспорт…'; renderQueue();
+
+    video.muted = false;
+    video.currentTime = state.trimStart;
+    await new Promise(res => { video.onseeked = res; setTimeout(res, 700); });
+    rec.start(250);
+    await video.play().catch(() => {});
+
+    const total = trimEndEff() - state.trimStart;
+    await new Promise(res => {
+      const iv = setInterval(() => {
+        const p = progress();
+        $('exportFill').style.width = Math.round(p * 100) + '%';
+        $('exportText').textContent = `Экспорт «${q.name}»: ${Math.round(p * 100)}% из ${fmt(total)} сек`;
+        if (exportCancel || video.currentTime >= trimEndEff() - 0.04 || video.ended) {
+          clearInterval(iv); res();
+        }
+      }, 120);
+    });
+    pauseVideo();
+    rec.stop();
+    await done;
+    state.exporting = false;
+    $('exportBar').hidden = true;
+    updateExportButtons();
+    if (exportCancel) { q.status = 'отменено'; renderQueue(); toast('Экспорт отменён'); return false; }
+
+    const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+    const blob = new Blob(chunks, { type: mime.split(';')[0] });
+    const base = q.name.replace(/\.[^.]+$/, '');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${base}-shorts.${ext}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    q.status = 'готово ✓ ' + ext.toUpperCase();
+    renderQueue();
+    toast(`Готово: ${base}-shorts.${ext} (${(blob.size / 1048576).toFixed(1)} МБ)`);
+    return true;
+  }
+  async function exportAll() {
+    for (let i = 0; i < state.queue.length; i++) {
+      const ok = await exportOne(i);
+      if (!ok) break;
+    }
+  }
+
+  /* ---------- пресеты ---------- */
+  function getPresets() {
+    try { return JSON.parse(localStorage.getItem('shorts-presets') || '{}'); } catch (e) { return {}; }
+  }
+  function renderPresets() {
+    const wrap = $('presetList');
+    const presets = getPresets();
+    wrap.innerHTML = '';
+    const names = Object.keys(presets);
+    if (!names.length) { wrap.innerHTML = '<p class="hint">Пресетов пока нет.</p>'; return; }
+    names.forEach(name => {
+      const d = document.createElement('div');
+      d.className = 'preset-item';
+      d.innerHTML = `<span class="nm"></span><button class="load">Применить</button><button class="del">✕</button>`;
+      d.querySelector('.nm').textContent = name;
+      d.querySelector('.load').onclick = () => { applySettings(presets[name]); autosave(); toast('Пресет применён: ' + name); };
+      d.querySelector('.del').onclick = () => {
+        const p = getPresets(); delete p[name];
+        localStorage.setItem('shorts-presets', JSON.stringify(p));
+        renderPresets();
+      };
+      wrap.appendChild(d);
+    });
+  }
+
+  /* ---------- обрезка ---------- */
+  function updateTrimLabel() {
+    $('trimLen').textContent = fmt(Math.max(0, trimEndEff() - state.trimStart));
+  }
+  function bindTrim() {
+    $('trimStart').oninput = e => {
+      state.trimStart = Math.min(+e.target.value, trimEndEff() - 0.2);
+      $('trimStartNum').value = fmt(state.trimStart);
+      video.currentTime = state.trimStart;
+      updateTrimLabel();
+    };
+    $('trimStartNum').onchange = e => {
+      state.trimStart = Math.max(0, Math.min(+e.target.value || 0, duration()));
+      $('trimStart').value = state.trimStart;
+      video.currentTime = state.trimStart;
+      updateTrimLabel();
+    };
+    $('trimEnd').oninput = e => {
+      const v = +e.target.value;
+      state.trimEnd = v >= duration() - 0.05 ? 0 : Math.max(v, state.trimStart + 0.2);
+      $('trimEndNum').value = fmt(trimEndEff());
+      updateTrimLabel();
+    };
+    $('trimEndNum').onchange = e => {
+      const v = +e.target.value || 0;
+      state.trimEnd = v <= 0 || v >= duration() ? 0 : v;
+      $('trimEnd').value = trimEndEff();
+      updateTrimLabel();
+    };
+  }
+
+  /* ---------- события ---------- */
+  function bind() {
+    const dz = $('dropZone');
+    dz.onclick = () => $('fileInput').click();
+    $('fileInput').onchange = e => { addVideos(e.target.files); e.target.value = ''; };
+    ['dragover', 'dragenter'].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); dz.classList.add('drag'); }));
+    ['dragleave', 'drop'].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); dz.classList.remove('drag'); }));
+    document.addEventListener('drop', e => {
+      const files = [...e.dataTransfer.files];
+      const vids = files.filter(f => f.type.startsWith('video/'));
+      const imgs = files.filter(f => f.type.startsWith('image/'));
+      if (vids.length && state.current >= 0 && e.target.closest && e.target.closest('#tab-banners')) addBanners(vids);
+      else if (vids.length) addVideos(vids);
+      if (imgs.length) addBanners(imgs);
+    });
+
+    $('btnPlay').onclick = () => state.playing ? pauseVideo() : playVideo();
+    $('btnMute').onclick = () => {
+      video.muted = !video.muted;
+      $('btnMute').textContent = video.muted ? '🔇 Без звука' : '🔊 Звук';
+    };
+    $('seek').oninput = e => { video.currentTime = +e.target.value; };
+
+    $('bgMode').onchange = e => { state.bgMode = e.target.value; $('bgColorRow').hidden = state.bgMode !== 'color'; autosave(); };
+    $('bgColor').oninput = e => { state.bgColor = e.target.value; autosave(); };
+    $('vidScale').oninput = e => { state.vidScale = +e.target.value; $('scaleVal').textContent = state.vidScale + '%'; autosave(); };
+    $('vidX').oninput = e => { state.vidX = +e.target.value; autosave(); };
+    $('vidY').oninput = e => { state.vidY = +e.target.value; autosave(); };
+    $('btnFit').onclick = () => { state.fitMode = 'fit'; state.vidScale = 100; syncUIFromState(); autosave(); };
+    $('btnFill').onclick = () => { state.fitMode = 'fill'; state.vidScale = 100; syncUIFromState(); autosave(); };
+    $('btnResetPos').onclick = () => { state.vidX = 0; state.vidY = 0; state.vidScale = 100; syncUIFromState(); autosave(); };
+
+    $('titleText').oninput = e => { state.title = e.target.value; autosave(); };
+    $('titleSize').oninput = e => { state.titleSize = +e.target.value; $('titleSizeVal').textContent = state.titleSize; autosave(); };
+    $('titleColor').oninput = e => { state.titleColor = e.target.value; autosave(); };
+    $('titleBg').oninput = e => { state.titleBg = e.target.value; autosave(); };
+    $('titleBgOn').onchange = e => { state.titleBgOn = e.target.checked; autosave(); };
+    $('watermark').oninput = e => { state.watermark = e.target.value; autosave(); };
+
+    $('effectOn').onchange = e => { state.effectOn = e.target.checked; buildEffectsGrid(); autosave(); };
+    $('zoneH').oninput = e => { state.zoneH = +e.target.value; $('zoneVal').textContent = state.zoneH + '%'; autosave(); };
+    $('fxCount').oninput = e => { state.count = +e.target.value; $('countVal').textContent = state.count; autosave(); };
+    $('fxSpeed').oninput = e => { state.speed = +e.target.value / 100; $('speedVal').textContent = state.speed.toFixed(1) + '×'; autosave(); };
+    $('fxSize').oninput = e => { state.size = +e.target.value / 100; $('sizeVal').textContent = state.size.toFixed(1) + '×'; autosave(); };
+    $('zoneAlpha').oninput = e => { state.zoneAlpha = +e.target.value; $('zoneAlphaVal').textContent = state.zoneAlpha + '%'; autosave(); };
+    $('fxColor1').oninput = e => { state.color1 = e.target.value; autosave(); };
+    $('fxColor2').oninput = e => { state.color2 = e.target.value; autosave(); };
+    $('fxBg').oninput = e => { state.fxBg = e.target.value; autosave(); };
+
+    $('btnRandom').onclick = () => {
+      const list = window.FX.list;
+      state.effect = list[Math.floor(Math.random() * list.length)].id;
+      state.effectOn = true;
+      const p = PALETTES[Math.floor(Math.random() * PALETTES.length)];
+      state.color1 = p[0]; state.color2 = p[1]; state.fxBg = p[2];
+      state.count = 25 + Math.round(Math.random() * 70);
+      state.speed = 0.7 + Math.random() * 0.9;
+      syncUIFromState(); autosave();
+      toast('🎲 ' + list.find(f => f.id === state.effect).name);
+    };
+    $('btnSafe').onclick = () => {
+      state.safeZones = !state.safeZones;
+      $('btnSafe').style.borderColor = state.safeZones ? '#22d3ee' : '';
+    };
+
+    document.querySelectorAll('.tab').forEach(tab => {
+      tab.onclick = () => {
+        document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+        document.querySelectorAll('.tabpage').forEach(p => p.classList.remove('active'));
+        tab.classList.add('active');
+        $('tab-' + tab.dataset.tab).classList.add('active');
+      };
+    });
+
+    $('btnAddBanner').onclick = () => $('bannerInput').click();
+    $('bannerInput').onchange = e => { addBanners(e.target.files); e.target.value = ''; };
+
+    $('expFormat').onchange = () => { updateFormatHint(); autosave(); };
+    $('expFps').onchange = autosave;
+    $('expBitrate').onchange = autosave;
+    $('btnExport').onclick = () => exportOne(state.current);
+    $('btnExport2').onclick = () => exportOne(state.current);
+    $('btnExportAll').onclick = exportAll;
+    $('btnCancelExport').onclick = () => { exportCancel = true; };
+
+    $('btnSavePreset').onclick = () => {
+      const name = $('presetName').value.trim() || ('Пресет ' + new Date().toLocaleTimeString('ru-RU'));
+      const p = getPresets();
+      p[name] = collectSettings();
+      localStorage.setItem('shorts-presets', JSON.stringify(p));
+      $('presetName').value = '';
+      renderPresets();
+      toast('Пресет сохранён: ' + name);
+    };
+
+    document.addEventListener('keydown', e => {
+      if (e.code === 'Space' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) {
+        e.preventDefault();
+        state.playing ? pauseVideo() : playVideo();
+      }
+    });
+  }
+
+  /* ---------- старт ---------- */
+  buildTemplates();
+  buildPalettes();
+  bind();
+  bindTrim();
+  renderBanners();
+  renderPresets();
+  try {
+    const saved = JSON.parse(localStorage.getItem('shorts-settings') || 'null');
+    if (saved) applySettings(saved); else syncUIFromState();
+  } catch (e) { syncUIFromState(); }
+  updateFormatHint();
+  updateExportButtons();
+  requestAnimationFrame(loop);
+})();
