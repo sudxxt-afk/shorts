@@ -503,6 +503,7 @@
       `Дубли декодера: ${m.duplicates ?? '?'}`,
       `Повторы декодера: ${m.retries ?? '?'}`,
       `Пропуски декодера: ${m.missing ?? '?'}`,
+      `Повторы последнего кадра на EOF: ${m.eofRepeats ?? '?'}`,
       `Время экспорта: ${elapsed.toFixed(2)} сек`,
       `Скорость экспорта: ${m.durationSec ? (m.durationSec / elapsed).toFixed(2) + 'x' : '?'}`,
       `Размер файла: ${entry ? entry.size + ' байт (' + fmtSize(entry.size) + ')' : (m.size ? m.size + ' байт' : '?')}`,
@@ -666,7 +667,31 @@
     box.hidden = false;
   }
   function duration() { return isFinite(video.duration) ? video.duration : 0; }
-  function trimEndEff() { return state.trimEnd > 0 ? state.trimEnd : duration(); }
+  function trimEndEff() {
+    const d = duration();
+    const e = state.trimEnd > 0 ? state.trimEnd : d;
+    // тримминг за пределами исходника не имеет смысла: раньше конец мог
+    // уехать за длительность (пресет/ручной ввод), и экспорт просил у
+    // декодера кадры, которых в файле нет
+    return d > 0 ? Math.min(e, d) : e;
+  }
+  // План офлайн-экспорта: границы тримминга клампятся к длительности
+  // исходника, число кадров — ceil, а не round: кадр i покрывает
+  // [i/fps, (i+1)/fps), поэтому ролик на 54.466 сек при 30 fps — это
+  // 1634 кадра, последний начинается на 54.433. round мог как срезать
+  // хвост, так и запросить кадр ровно на конце видеодорожки, где
+  // декодер отдаёт повтор последнего сэмпла (см. openMbFrameSource).
+  function exportFramePlan(fps) {
+    const d = duration();
+    let trimStart = Math.max(0, state.trimStart || 0);
+    if (d > 0) trimStart = Math.min(trimStart, d);
+    const trimEnd = Math.max(trimStart, trimEndEff());
+    const totalDur = trimEnd - trimStart;
+    const totalFrames = Math.max(1, Math.ceil(totalDur * fps - 1e-4));
+    const timestamps = [];
+    for (let i = 0; i < totalFrames; i++) timestamps.push(trimStart + i / fps);
+    return { trimStart, trimEnd, totalDur, totalFrames, timestamps };
+  }
   function progress() {
     const a = state.trimStart, b = trimEndEff();
     if (b <= a) return 0;
@@ -2509,17 +2534,32 @@
   // декодирование с этого места, а не тихий старый кадр в файле.
   // Легитимный дубль при исходнике 24 fps и экспорте 30 fps дублем
   // не считается: сэмпл ещё покрывает ожидаемое время.
+  // Граница конца: длительность контейнера/аудио часто длиннее
+  // видеодорожки, и последние запрошенные кадры лежат за её концом.
+  // mediabunny там не отдаёт null, а бесконечно повторяет последний
+  // сэмпл — раньше это считалось дублем, 3 retry давали тот же сэмпл,
+  // и экспорт падал у самого конца («декодер не дал кадр на 54.43»).
+  // Поэтому конец именно видеодорожки берём из computeDuration():
+  // ожидаемое время за ним — легитимный EOF, последний кадр
+  // повторяется до конца тримминга и считается в stats.eofRepeats,
+  // а не в дублях. Дубль/пропуск в середине (expected заметно раньше
+  // конца дорожки) по-прежнему retry и честная ошибка.
   async function openMbFrameSource(MB, file, timestamps, fps) {
     const input = new MB.Input({ source: new MB.BlobSource(file), formats: MB.ALL_FORMATS });
     try {
       const track = await input.getPrimaryVideoTrack();
       if (!track) throw new Error('нет видеодорожки');
       if (!(await track.canDecode())) throw new Error('кодек исходника не декодируется браузером');
+      let trackEnd = null;
+      try {
+        const d = await track.computeDuration();
+        if (isFinite(d) && d > 0) trackEnd = d;
+      } catch (e) { /* без конца дорожки EOF определим по последнему кадру */ }
       const sink = new MB.VideoSampleSink(track);
       let iter = sink.samplesAtTimestamps(timestamps);
       let prev = null, cur = null;
       let lastSampleTs = null;
-      const stats = { duplicates: 0, retries: 0, missing: 0, maxTimestampError: 0 };
+      const stats = { duplicates: 0, retries: 0, missing: 0, eofRepeats: 0, maxTimestampError: 0 };
       const frameDur = 1 / (fps || 30);
       function sampleCovers(sample, expected) {
         if (!sample) return false;
@@ -2539,10 +2579,19 @@
               Math.abs(sample.timestamp - lastSampleTs) < 1e-6 &&
               expected >= sample.timestamp + (sample.duration || frameDur) - 1e-6;
             if (sample && sampleCovers(sample, expected) && !staleDuplicate) break;
-            // последний кадр может выходить за конец исходника: там
-            // повтор предыдущего честно регистрируем, но не падаем
-            if (!sample && i === timestamps.length - 1 && cur) {
-              stats.missing++;
+            // EOF: ожидаемое время на конце видеодорожки или за ним
+            // (аудио/контейнер длиннее видео). Если декодер отдал
+            // сэмпл новее предыдущего — это и есть последний кадр,
+            // берём его; если тот же самый или null — повторяем
+            // текущий последний кадр, это не дубль и не пропуск.
+            const atEof = trackEnd !== null
+              ? expected >= trackEnd - frameDur * 0.01
+              : i === timestamps.length - 1;
+            if (atEof && sample &&
+                (lastSampleTs === null || sample.timestamp > lastSampleTs + 1e-6)) break;
+            if (atEof && cur) {
+              stats.eofRepeats++;
+              if (sample) sample.close();
               sample = null;
               break;
             }
@@ -2598,14 +2647,22 @@
       el.onloadedmetadata = () => { clearTimeout(to); res(); };
       el.onerror = () => { clearTimeout(to); rej(new Error('видео не открылось для seek-экспорта')); };
     });
-    const stats = { duplicates: 0, retries: 0, missing: 0, maxTimestampError: 0 };
+    const stats = { duplicates: 0, retries: 0, missing: 0, eofRepeats: 0, maxTimestampError: 0 };
     let lastTime = null;
     return {
       kind: 'seek', input: null, stats,
       async next(i) {
         const expected = trimStart + i / fps;
-        await seekTo(el, expected, { strict: true, fps });
-        if (lastTime !== null && Math.abs(el.currentTime - lastTime) < 1e-6 && i > 0) {
+        // за концом исходника seek клампится браузером к duration и
+        // strict-проверка падала: целимся чуть раньше конца, кадр там
+        // последний, повтор честно считаем eofRepeats, а не дублем
+        const mediaDur = isFinite(el.duration) ? el.duration : 0;
+        const atEof = mediaDur > 0 && expected >= mediaDur - 1e-6;
+        const target = mediaDur > 0
+          ? Math.min(expected, Math.max(0, mediaDur - 0.001)) : expected;
+        await seekTo(el, target, { strict: true, fps });
+        if (atEof) stats.eofRepeats++;
+        else if (lastTime !== null && Math.abs(el.currentTime - lastTime) < 1e-6 && i > 0) {
           stats.duplicates++;
         }
         lastTime = el.currentTime;
@@ -2876,14 +2933,9 @@
         check();
       });
     }
-    const trimStart = state.trimStart;
-    const trimEnd = trimEndEff();
-    const totalDur = trimEnd - trimStart;
+    const { trimStart, totalDur, totalFrames, timestamps } = exportFramePlan(fps);
     if (!(totalDur > 0.05)) { lastFastError = 'слишком короткий отрезок для экспорта'; return bail('error'); }
-    const totalFrames = Math.max(1, Math.round(totalDur * fps));
     setExportMetrics({ durationSec: totalDur, expectedFrames: totalFrames });
-    const timestamps = [];
-    for (let i = 0; i < totalFrames; i++) timestamps.push(trimStart + i / fps);
     q.status = 'быстрый экспорт…'; renderQueue();
 
     // снимок состояния, которое мутации/эффект изменят за экспорт
@@ -3058,6 +3110,7 @@
         duplicates: source.stats ? source.stats.duplicates : null,
         retries: source.stats ? source.stats.retries : null,
         missing: source.stats ? source.stats.missing : null,
+        eofRepeats: source.stats ? source.stats.eofRepeats : null,
         maxTimestampError: source.stats ? source.stats.maxTimestampError : null });
       exportLogEvent(`fast: кадров ${totalFrames}, декодер дублей ${source.stats ? source.stats.duplicates : '?'}, повторов ${source.stats ? source.stats.retries : '?'}`);
       const entry = await saveExportBlob(blob, q.name, 'mp4', totalDur);
@@ -3285,17 +3338,13 @@
         check();
       });
     }
-    const trimStart = state.trimStart, trimEnd = trimEndEff();
-    const totalDur = trimEnd - trimStart;
+    const { trimStart, totalDur, totalFrames, timestamps } = exportFramePlan(fps);
     if (!(totalDur > 0.05)) {
       setQueueError(q, 'слишком короткий отрезок для экспорта');
       showExportError(q);
       return bail(false);
     }
-    const totalFrames = Math.max(1, Math.round(totalDur * fps));
     setExportMetrics({ durationSec: totalDur, expectedFrames: totalFrames });
-    const timestamps = [];
-    for (let i = 0; i < totalFrames; i++) timestamps.push(trimStart + i / fps);
     q.status = 'ffmpeg-экспорт…'; renderQueue();
     const savedColors = [state.color1, state.color2, state.fxBg];
     const savedMut = { timer: mutateTimer, factor: mutateSpeedFactor, target: mutateSpeedTarget, mix: colorMix };
@@ -3466,6 +3515,7 @@
         duplicates: source.stats ? source.stats.duplicates : null,
         retries: source.stats ? source.stats.retries : null,
         missing: source.stats ? source.stats.missing : null,
+        eofRepeats: source.stats ? source.stats.eofRepeats : null,
         maxTimestampError: source.stats ? source.stats.maxTimestampError : null });
       exportLogEvent(`ffmpeg: файл собран ${fin.file}, кадров ${fin.frames}, размер ${fin.size}, лог ${fin.logFile || '?'}`);
       const blob = await (await fetch(fin.download)).blob();

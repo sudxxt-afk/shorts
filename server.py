@@ -384,6 +384,7 @@ class Session:
             f"Дубли декодера: {stats.get('duplicates', '?')}",
             f"Повторы декодера: {stats.get('retries', '?')}",
             f"Пропуски декодера: {stats.get('missing', '?')}",
+            f"Повторы последнего кадра на EOF: {stats.get('eofRepeats', '?')}",
             f"Макс. ошибка таймстампа декодера: {stats.get('maxTimestampError', '?')} сек",
         ]
         if render:
