@@ -6,15 +6,19 @@
 
 Как работает экспорт (стабильно, без привязки к реальному времени):
   1. Браузер детерминированно рендерит кадры 1080×1920 (видео + залипалка +
-     баннеры + заголовок) и шлёт их сюда по одному JPEG.
+     баннеры + заголовок) и шлёт их сюда одним потоком raw BGRA без
+     промежуточного JPEG (JPEG по одному кадру — только фолбэк).
   2. Сервер пишет кадры в ffmpeg через pipe: H.264 — аппаратный h264_vaapi
-     (Intel), если реально работает, иначе libx264 superfast.
+     (Intel), если реально работает, иначе libx264 preset fast; профиль
+     high/max — CRF 18/17 (VAAPI: CQP с тем же QP).
   3. Звук: исходник по триммингу + синтезированный звук залипалки (WAV из
      браузера) миксуются ffmpeg в AAC.
 Каждый кадр гарантированно попадает в файл: сколько бы ни считался кадр,
 дырки в видео не будет. Никаких зависимостей, только Python stdlib + ffmpeg.
 Слушает только 127.0.0.1 — снаружи недоступен.
 """
+import base64
+import hashlib
 import json
 import os
 import re
@@ -170,7 +174,16 @@ class Session:
     def __init__(self, cfg):
         self.id = uuid.uuid4().hex
         self.fps = 60 if int(cfg.get("fps", 30)) == 60 else 30
-        self.bitrate = max(1_000_000, min(12_000_000, int(cfg.get("bitrate", 8_000_000))))  # потолок 12 Мбит/с: предсказуемый размер
+        bitrate_cap = 25_000_000 if self.fps == 60 else 16_000_000
+        self.bitrate = max(1_000_000, min(bitrate_cap, int(cfg.get("bitrate", 8_000_000))))
+        self.profile = cfg.get("profile") if cfg.get("profile") in ("standard", "high", "max") else "standard"
+        self.crf = {"high": 18, "max": 17}.get(self.profile)
+        self.frame_format = cfg.get("frameFormat") if cfg.get("frameFormat") in ("bgra", "rgba", "jpeg") else "jpeg"
+        self.width = max(2, int(cfg.get("width", 1080)))
+        self.height = max(2, int(cfg.get("height", 1920)))
+        self.frame_size = self.width * self.height * 4 if self.frame_format in ("bgra", "rgba") else None
+        self.cancelled = False
+        self.source_stats = cfg.get("sourceStats") or {}
         self.total_frames = max(1, int(cfg.get("totalFrames", 1)))
         self.duration = max(0.05, float(cfg.get("duration", self.total_frames / self.fps)))
         self.trim_start = max(0.0, float(cfg.get("trimStart", 0)))
@@ -206,12 +219,19 @@ class Session:
         cmd = [ff, "-hide_banner", "-loglevel", "error", "-y"]
         if self.encoder == "h264_vaapi":
             cmd += ["-vaapi_device", "/dev/dri/renderD128"]
-        cmd += ["-f", "image2pipe", "-framerate", str(self.fps), "-i", "pipe:0"]
-        # кадры из браузера — JPEG full-range; честно переводим в limited
+        if self.frame_format in ("bgra", "rgba"):
+            # raw BGRA/RGBA одним потоком: никакого промежуточного JPEG и
+            # 1800 HTTP-запросов на минуту видео; в YUV конвертирует ffmpeg
+            cmd += ["-f", "rawvideo", "-pix_fmt", self.frame_format,
+                    "-s", f"{self.width}x{self.height}",
+                    "-framerate", str(self.fps), "-i", "pipe:0"]
+        else:
+            cmd += ["-f", "image2pipe", "-framerate", str(self.fps), "-i", "pipe:0"]
+        # кадры из браузера — full-range BT.709; честно переводим в limited
         # BT.709 и тегируем, иначе плееры показывают вымытую/битую картинку
-        vf = "scale=in_range=full:out_range=limited:out_color_matrix=bt709,format=nv12,hwupload" \
+        vf = "scale=in_range=full:in_color_matrix=bt709:out_range=limited:out_color_matrix=bt709,format=nv12,hwupload" \
             if self.encoder == "h264_vaapi" else \
-            "scale=in_range=full:out_range=limited:out_color_matrix=bt709,format=yuv420p"
+            "scale=in_range=full:in_color_matrix=bt709:out_range=limited:out_color_matrix=bt709,format=yuv420p"
         cmd += ["-vf", vf,
                 "-color_range", "tv", "-colorspace", "bt709",
                 "-color_trc", "bt709", "-color_primaries", "bt709",
@@ -219,14 +239,24 @@ class Session:
                 "-video_track_timescale", "90000",
                 "-frames:v", str(self.total_frames), "-an"]
         if self.encoder == "h264_vaapi":
-            # явный CBR: в auto-режиме часть Intel-драйверов игнорирует
-            # maxrate и пишет с огромным битрейтом
-            cmd += ["-c:v", "h264_vaapi", "-profile:v", "high", "-rc_mode", "CBR"]
+            if self.crf:
+                cmd += ["-c:v", "h264_vaapi", "-profile:v", "high",
+                        "-rc_mode", "CQP", "-qp", str(self.crf)]
+            else:
+                # явный CBR: в auto-режиме часть Intel-драйверов игнорирует
+                # maxrate и пишет с огромным битрейтом
+                cmd += ["-c:v", "h264_vaapi", "-profile:v", "high", "-rc_mode", "CBR",
+                        "-b:v", str(self.bitrate), "-maxrate", str(self.bitrate),
+                        "-bufsize", str(self.bitrate * 2)]
         else:
-            cmd += ["-c:v", "libx264", "-preset", "superfast", "-profile:v", "high"]
-        cmd += ["-b:v", str(self.bitrate), "-maxrate", str(self.bitrate),
-                "-bufsize", str(self.bitrate * 2), "-g", str(self.fps * 2),
-                str(self.video_tmp)]
+            cmd += ["-c:v", "libx264", "-preset", "fast", "-profile:v", "high"]
+            if self.crf:
+                cmd += ["-crf", str(self.crf),
+                        "-maxrate", str(self.bitrate), "-bufsize", str(self.bitrate * 2)]
+            else:
+                cmd += ["-b:v", str(self.bitrate), "-maxrate", str(self.bitrate),
+                        "-bufsize", str(self.bitrate * 2)]
+        cmd += ["-g", str(self.fps * 2), str(self.video_tmp)]
         log = open(self.tmp / "ffmpeg.log", "wb")
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                      stdout=subprocess.DEVNULL, stderr=log)
@@ -278,6 +308,11 @@ class Session:
             raise RuntimeError("ffmpeg не подмешал звук. " + tail.strip())
 
     def write_frame(self, data):
+        if self.cancelled:
+            raise RuntimeError("экспорт отменён")
+        if self.frame_size and len(data) != self.frame_size:
+            raise RuntimeError(
+                f"raw-кадр {len(data)} байт вместо {self.frame_size}")
         if not self.proc or self.proc.poll() is not None:
             raise RuntimeError("ffmpeg завершился раньше времени. " + self.log_tail())
         try:
@@ -317,7 +352,8 @@ class Session:
             if abs(info["duration"] - expect_dur) > max(0.6, expect_dur * 0.02):
                 problems.append(
                     f"длительность {info['duration']:.2f} сек вместо {expect_dur:.2f}")
-        if info and info["bit_rate"] and info["bit_rate"] > (self.bitrate + 192_000) * 1.35:
+        bitrate_limit = (60_000_000 if self.crf else (self.bitrate + 192_000) * 1.35)
+        if info and info["bit_rate"] and info["bit_rate"] > bitrate_limit:
             problems.append(
                 f"битрейт {info['bit_rate'] / 1e6:.1f} Мбит/с при заданных "
                 f"{self.bitrate / 1e6:.0f}")
@@ -340,6 +376,9 @@ class Session:
             "fps": self.fps,
             "duration": info["duration"] if info else expect_dur,
             "bitRate": info["bit_rate"] if info else None,
+            "profile": self.profile,
+            "frameFormat": self.frame_format,
+            "sourceStats": self.source_stats,
             "download": "/exports/" + quote(self.output_path.name),
         }
         self.done = True
@@ -347,6 +386,7 @@ class Session:
         return result
 
     def cancel(self):
+        self.cancelled = True
         if self.proc and self.proc.poll() is None:
             try:
                 self.proc.kill()
@@ -412,6 +452,85 @@ class Handler(BaseHTTPRequestHandler):
                 left -= len(chunk)
         return length - left
 
+    def _ws_send(self, opcode, payload):
+        if isinstance(payload, str):
+            payload = payload.encode()
+        header = bytearray([0x80 | opcode])
+        n = len(payload)
+        if n < 126:
+            header.append(n)
+        elif n < 65536:
+            header.append(126)
+            header += n.to_bytes(2, "big")
+        else:
+            header.append(127)
+            header += n.to_bytes(8, "big")
+        self.wfile.write(bytes(header) + payload)
+        self.wfile.flush()
+
+    def _read_exact(self, n):
+        data = bytearray()
+        while len(data) < n:
+            chunk = self.rfile.read(n - len(data))
+            if not chunk:
+                raise ConnectionError("WebSocket закрылся")
+            data.extend(chunk)
+        return bytes(data)
+
+    def handle_frames_ws(self, sess):
+        """Raw-кадры одним WebSocket-соединением с подтверждением каждого
+        кадра: клиент держит окно в 2 кадра, память не растёт."""
+        key = self.headers.get("Sec-WebSocket-Key")
+        if not key:
+            self.send_json({"ok": False, "error": "нужен WebSocket"}, 400)
+            return
+        accept = base64.b64encode(hashlib.sha1(
+            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+        self.close_connection = True
+        message = bytearray()
+        try:
+            while True:
+                head = self._read_exact(2)
+                fin = bool(head[0] & 0x80)
+                opcode = head[0] & 0x0f
+                masked = bool(head[1] & 0x80)
+                length = head[1] & 0x7f
+                if length == 126:
+                    length = int.from_bytes(self._read_exact(2), "big")
+                elif length == 127:
+                    length = int.from_bytes(self._read_exact(8), "big")
+                mask = self._read_exact(4) if masked else b""
+                payload = bytearray(self._read_exact(length)) if length else bytearray()
+                if masked and length:
+                    # XOR через большие числа (C), а не побайтный цикл:
+                    # кадр 8,3 МБ побайтно стоил секунды на слабом CPU
+                    mask_rep = (mask * (length // 4 + 1))[:length]
+                    payload = bytearray(
+                        (int.from_bytes(payload, "little") ^
+                         int.from_bytes(mask_rep, "little")).to_bytes(length, "little"))
+                if opcode == 8:  # close
+                    break
+                if opcode == 9:  # ping -> pong
+                    self._ws_send(10, bytes(payload))
+                    continue
+                if opcode in (0, 2):
+                    message.extend(payload)
+                    if fin:
+                        sess.write_frame(bytes(message))
+                        message.clear()
+                        self._ws_send(1, json.dumps(
+                            {"ok": True, "frames": sess.frames_written}))
+        except Exception as e:
+            try:
+                self._ws_send(1, json.dumps({"ok": False, "error": str(e)}))
+            except Exception:
+                pass
+
     def get_session(self, sid):
         with SESSIONS_LOCK:
             return SESSIONS.get(sid)
@@ -431,6 +550,14 @@ class Handler(BaseHTTPRequestHandler):
                 "encoder": enc or None,
                 "exportsDir": str(EXPORTS),
             })
+            return
+        m = re.match(r"^/api/export/([0-9a-f]{32})/frames-ws$", path)
+        if m:
+            sess = self.get_session(m.group(1))
+            if not sess:
+                self.send_json({"ok": False, "error": "сессия экспорта не найдена"}, 404)
+                return
+            self.handle_frames_ws(sess)
             return
         if path == "/":
             path = "/index.html"
@@ -515,7 +642,13 @@ class Handler(BaseHTTPRequestHandler):
                     sess.write_frame(data)
                     self.send_json({"ok": True, "frames": sess.frames_written})
                 elif action == "finish":
-                    self.read_body(1024 * 1024)
+                    raw = self.read_body(1024 * 1024)
+                    try:
+                        payload = json.loads(raw or b"{}")
+                        if isinstance(payload, dict) and payload.get("sourceStats"):
+                            sess.source_stats = payload["sourceStats"]
+                    except Exception:
+                        pass
                     result = sess.finish()
                     self.drop_session(sess.id)
                     self.send_json(result)

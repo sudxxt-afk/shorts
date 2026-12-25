@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Shorts Залипалки — редактор</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
-<link rel="stylesheet" href="style.css?v=17">
+<link rel="stylesheet" href="style.css?v=18">
 </head>
 <body>
 <header class="topbar">
@@ -214,21 +214,33 @@
         <p class="hint" id="formatHint"></p>
         <label class="fld"><span>Разрешение обычного движка</span>
           <select id="expRes">
-            <option value="auto" selected>🤖 Авто (1080×1920, если комп тянет, иначе 720×1280)</option>
+            <option value="auto" selected>🤖 Авто = 1080×1920 (качество сами не режем)</option>
             <option value="1080">1080×1920 (полное)</option>
             <option value="720">720×1280 (лёгкий режим, плавнее)</option>
           </select>
         </label>
-        <p class="hint" id="resHint">Если готовый файл дёргается и кадры выпадают, комп не держит рендер в полном разрешении. Авто сам уйдёт в 720×1280, файл будет плавным. Быстрый движок всегда пишет 1080×1920 покадрово, там кадров не теряется.</p>
+        <p class="hint" id="resHint">Разрешение обычного движка меняется только вручную. Авто не снижает ни разрешение, ни битрейт: если комп не тянет realtime, сайт честно покажет выпавшие кадры. Офлайн-движки всегда пишут 1080×1920 покадрово.</p>
         <label class="fld"><span>Кадров в секунду</span>
           <select id="expFps"><option value="30" selected>30 fps (рекомендуется)</option><option value="60">60 fps (вдвое дольше экспорт)</option></select>
         </label>
         <label class="fld"><span>Битрейт видео</span>
           <select id="expBitrate">
+            <option value="6000000">6 Мбит/с (компактно)</option>
             <option value="8000000" selected>8 Мбит/с (хватает для Shorts)</option>
             <option value="12000000">12 Мбит/с</option>
+            <option value="16000000">16 Мбит/с (потолок при 30 fps)</option>
+            <option value="20000000">20 Мбит/с (только 60 fps)</option>
+            <option value="25000000">25 Мбит/с (потолок при 60 fps)</option>
           </select>
         </label>
+        <label class="fld"><span>Профиль кодирования</span>
+          <select id="expProfile">
+            <option value="standard" selected>Обычный (выбранный битрейт, предсказуемый размер)</option>
+            <option value="high">Высокое качество (CRF 18, файл больше)</option>
+            <option value="max">Максимальное (CRF 17, файл ещё больше)</option>
+          </select>
+        </label>
+        <p class="hint">CRF работает в ffmpeg-экспорте. В браузерных движках высокое качество означает битрейт у потолка: 16 Мбит/с при 30 fps, 25 при 60.</p>
         <label class="fld"><span>Качество залипалки в экспорте</span>
           <select id="expFxQuality">
             <option value="fast" selected>Быстро (без тяжёлых теней, выглядит почти так же)</option>
@@ -261,7 +273,8 @@
 <div id="saveResult" class="save-result" hidden></div>
 <div id="toast" class="toast" hidden></div>
 
-<script src="effects.js?v=17"></script>
-<script src="app.js?v=17"></script>
+<script src="perf.js?v=18"></script>
+<script src="effects.js?v=18"></script>
+<script src="app.js?v=18"></script>
 </body>
 </html>
