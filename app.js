@@ -923,6 +923,52 @@
     ctx.restore();
   }
 
+  // При экспорте предпросмотр НЕ показываем: поверх канваса статичная
+  // заглушка с прогрессом, весь рендер идёт в фоне (OffscreenCanvas /
+  // невидимый канвас захвата) и не конкурирует с видимым предпросмотром.
+  // Видимость ведём от state.exporting одним интервалом — так оверлей
+  // гарантированно снимется на любом выходе из любого движка, включая
+  // ошибки и отмену, а предпросмотр сам вернётся (loop снова рисует).
+  function syncExportOverlay() {
+    const ov = $('exportOverlay');
+    if (!ov) return;
+    const on = !!state.exporting;
+    if (ov.hidden === !on) {
+      if (!on) return;
+    } else {
+      ov.hidden = !on;
+      if (!on) return;
+    }
+    const txt = $('exportText') ? $('exportText').textContent : '';
+    if (txt) $('exportOverlayText').textContent = txt;
+    const fill = $('exportFill') ? $('exportFill').style.width : '0%';
+    $('exportOverlayFill').style.width = fill || '0%';
+  }
+  setInterval(syncExportOverlay, 250);
+  // Залипалка при каждом экспорте играет заново с нуля: состояние эффекта,
+  // время и мутации сбрасываем детерминированно, счётчик стартует с начала.
+  // Снимок цветов/мутаций возвращаем после экспорта, чтобы предпросмотр
+  // не уехал от настроек пользователя.
+  function resetEffectForExport() {
+    const saved = {
+      colors: [state.color1, state.color2, state.fxBg],
+      mut: { timer: mutateTimer, factor: mutateSpeedFactor, target: mutateSpeedTarget, mix: colorMix },
+    };
+    window.FX.reset();
+    fxTime = 0;
+    mutateTimer = 0; mutateSpeedFactor = 1; mutateSpeedTarget = 1; colorMix = 1;
+    return saved;
+  }
+  function restoreEffectAfterExport(saved) {
+    if (saved) {
+      state.color1 = saved.colors[0]; state.color2 = saved.colors[1]; state.fxBg = saved.colors[2];
+      mutateTimer = saved.mut.timer; mutateSpeedFactor = saved.mut.factor;
+      mutateSpeedTarget = saved.mut.target; colorMix = saved.mut.mix;
+    }
+    window.FX.reset();
+    fxTime = 0;
+  }
+
   let lastRenderTs = 0, lastDomSync = 0;
   // Пейсинг обычного экспорта: кадры рисуем строго по расписанию fps и
   // отдаём в захват вручную (captureStream(0) + requestFrame), а не как
@@ -961,14 +1007,8 @@
       if (rtExport.track && rtExport.track.requestFrame) {
         try { rtExport.track.requestFrame(); } catch (e) {}
       }
-      // предпросмотр обновляем редко и дёшево: экспортный канвас не видимый,
-      // не композитится каждый кадр и не конкурирует с захватом
-      if (rtExport.canvas && ts - rtExport.lastCopy > 600) {
-        rtExport.lastCopy = ts;
-        const pc = canvas.getContext('2d');
-        pc.setTransform(1, 0, 0, 1, 0, 0);
-        pc.drawImage(rtExport.canvas, 0, 0, canvas.width, canvas.height);
-      }
+      // предпросмотр при экспорте не обновляем вообще: поверх него
+      // статичная заглушка, рендер только в невидимый канвас захвата
       if (duration() && ts - lastDomSync > 250) {
         lastDomSync = ts;
         if (document.activeElement !== $('seek')) $('seek').value = video.currentTime;
@@ -1575,7 +1615,8 @@
       return false;
     }
     const fps = +$('expFps').value || 30; // fps всегда выбор пользователя, авто его не снижает
-    state.exporting = true; updateExportButtons(); // loop перестаёт рисовать предпросмотр
+    state.exporting = true; updateExportButtons(); // loop перестаёт рисовать предпросмотр, поверх — заглушка
+    const savedFx = resetEffectForExport(); // залипалка заново с нуля
     // разрешение: авто меряет кадр и выбирает плавное
     const resMode = $('expRes') ? $('expRes').value : 'auto';
     let scale = resMode === '720' ? 2 / 3 : 1;
@@ -1637,7 +1678,7 @@
       });
     } catch (e) {
       state.exporting = false;
-      ctx = prevCtx; rtExportScale = 1; exportPerfOverride = null; applyPreviewSize(); updateExportButtons();
+      ctx = prevCtx; rtExportScale = 1; exportPerfOverride = null; restoreEffectAfterExport(savedFx); applyPreviewSize(); updateExportButtons();
       setQueueError(q, 'MediaRecorder не стартовал: ' + errText(e), 'mimeType: ' + mime);
       showExportError(q);
       return false;
@@ -1667,7 +1708,7 @@
     }
     if (video.paused) {
       state.exporting = false;
-      ctx = prevCtx; rtExportScale = 1; exportPerfOverride = null; applyPreviewSize();
+      ctx = prevCtx; rtExportScale = 1; exportPerfOverride = null; restoreEffectAfterExport(savedFx); applyPreviewSize();
       $('exportBar').hidden = true;
       updateExportButtons();
       setQueueError(q, 'видео не запустилось для экспорта' + (playErr ? ': ' + errText(playErr) : ''),
@@ -1676,6 +1717,10 @@
       return false;
     }
     state.playing = true;
+    // замер кадра выше уже шагнул эффект — перед записью сбрасываем ещё раз,
+    // чтобы первый кадр файла был началом залипалки, счётчик с нуля
+    window.FX.reset(); fxTime = 0;
+    mutateTimer = 0; mutateSpeedFactor = 1; mutateSpeedTarget = 1; colorMix = 1;
     // пейсинг: loop рисует строго по расписанию и отдаёт кадры в захват
     Object.assign(rtExport, {
       active: true, fps, nextAt: 0, lastDrawTs: 0,
@@ -1704,7 +1749,7 @@
     try { if (rec.state !== 'inactive') rec.stop(); } catch (e) {}
     await done;
     state.exporting = false;
-    ctx = prevCtx; rtExportScale = 1; exportPerfOverride = null; applyPreviewSize();
+    ctx = prevCtx; rtExportScale = 1; exportPerfOverride = null; restoreEffectAfterExport(savedFx); applyPreviewSize();
     $('exportBar').hidden = true;
     updateExportButtons();
     if (exportCancel) { q.status = 'отменено'; renderQueue(); toast('Экспорт отменён'); return false; }

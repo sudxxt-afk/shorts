@@ -206,3 +206,12 @@ input[type=range]{width:100%;accent-color:var(--accent);height:26px;cursor:point
   color:#ffd7e2;border-radius:8px;padding:6px 9px;font-size:12px;font-weight:700;cursor:pointer;text-align:left;
 }
 .queue-item .qcopy:hover{border-color:#ff6b8a}
+
+.export-overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:28px;background:radial-gradient(500px 500px at 50% 38%,rgba(255,59,122,.16),transparent),#070a16;z-index:5}
+.export-overlay[hidden]{display:none!important}
+.export-spinner{width:54px;height:54px;border-radius:50%;border:5px solid rgba(255,255,255,.14);border-top-color:var(--accent);animation:export-spin .8s linear infinite}
+@keyframes export-spin{to{transform:rotate(360deg)}}
+.export-overlay-title{font-size:22px;font-weight:800;color:#fff}
+.export-overlay-text{font-size:13px;color:var(--muted);max-width:90%;overflow-wrap:anywhere}
+.export-overlay-track{width:min(320px,85%);height:10px;background:#0d1226;border-radius:5px;overflow:hidden}
+#exportOverlayFill{height:100%;width:0%;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .2s}

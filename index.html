@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Shorts Залипалки — редактор</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
-<link rel="stylesheet" href="style.css?v=15">
+<link rel="stylesheet" href="style.css?v=16">
 </head>
 <body>
 <header class="topbar">
@@ -89,6 +89,12 @@
   <section class="stage">
     <div class="phone" id="phoneWrap">
       <canvas id="canvas" width="540" height="960"></canvas>
+      <div id="exportOverlay" class="export-overlay" hidden>
+        <div class="export-spinner"></div>
+        <div class="export-overlay-title">Рендерится в фоне</div>
+        <div id="exportOverlayText" class="export-overlay-text">Экспорт…</div>
+        <div class="export-overlay-track"><div id="exportOverlayFill"></div></div>
+      </div>
       <div id="emptyHint" class="empty-hint">Кидай видео слева 👈<br><small>1080×1920 · Shorts</small></div>
     </div>
     <div class="stage-info">
@@ -257,7 +263,7 @@
 <div id="saveResult" class="save-result" hidden></div>
 <div id="toast" class="toast" hidden></div>
 
-<script src="effects.js?v=15"></script>
-<script src="app.js?v=15"></script>
+<script src="effects.js?v=16"></script>
+<script src="app.js?v=16"></script>
 </body>
 </html>

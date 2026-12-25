@@ -43,8 +43,11 @@ def ffmpeg_path():
 
 
 def probe_encoder():
-    """Проверяем аппаратный VAAPI реальным тестовым энкодом, а не списком
-    кодеков: h264_vaapi может числиться, но без /dev/dri и драйвера падать."""
+    """Проверяем аппаратный VAAPI реальным энкодом в ПОЛНОМ размере
+    1080×1920 с теми же параметрами, что экспорт, и проверяем, что файл
+    декодируется и кадров ровно столько, сколько писали. Раньше проба была
+    256×256: на части Intel-драйверов она проходит, а реальный экспорт
+    даёт битое видео. Не прошла полная проба — честный libx264."""
     global ENCODER_CACHE
     if ENCODER_CACHE is not None:
         return ENCODER_CACHE
@@ -54,20 +57,50 @@ def probe_encoder():
         return ENCODER_CACHE
     enc = "libx264"
     if Path("/dev/dri/renderD128").exists():
+        tmp = None
         try:
+            with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+                tmp = f.name
             r = subprocess.run(
-                [ff, "-hide_banner", "-loglevel", "error",
+                [ff, "-hide_banner", "-loglevel", "error", "-y",
                  "-vaapi_device", "/dev/dri/renderD128",
-                 "-f", "lavfi", "-i", "color=black:s=256x256:r=30",
-                 "-frames:v", "5", "-vf", "format=nv12,hwupload",
-                 "-c:v", "h264_vaapi", "-f", "null", "-"],
-                capture_output=True, timeout=20)
-            if r.returncode == 0:
-                enc = "h264_vaapi"
+                 "-f", "lavfi", "-i", "testsrc2=size=1080x1920:rate=30:duration=1",
+                 "-vf", "format=nv12,hwupload",
+                 "-r", "30", "-frames:v", "30", "-an",
+                 "-c:v", "h264_vaapi", "-profile:v", "high",
+                 "-b:v", "8000000", "-maxrate", "8000000", "-bufsize", "16000000",
+                 "-g", "60", tmp],
+                capture_output=True, timeout=60)
+            if r.returncode == 0 and count_video_frames(tmp) == 30:
+                # и полное декодирование без ошибок
+                d = subprocess.run([ff, "-v", "error", "-i", tmp, "-f", "null", "-"],
+                                   capture_output=True, timeout=60)
+                if d.returncode == 0 and not d.stderr.strip():
+                    enc = "h264_vaapi"
         except Exception:
             pass
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
     ENCODER_CACHE = enc
     return enc
+
+
+def count_video_frames(path):
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe or not path:
+        return -1
+    try:
+        r = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0", "-count_packets",
+             "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=120)
+        return int(r.stdout.strip().split(",")[0])
+    except Exception:
+        return -1
 
 
 def sanitize_filename(name, fallback="shorts.mp4"):
@@ -143,10 +176,17 @@ class Session:
         if self.encoder == "h264_vaapi":
             cmd += ["-vaapi_device", "/dev/dri/renderD128"]
         cmd += ["-f", "image2pipe", "-framerate", str(self.fps), "-i", "pipe:0"]
-        cmd += ["-vf", "format=nv12,hwupload" if self.encoder == "h264_vaapi" else "format=yuv420p",
+        # кадры из браузера — JPEG full-range; честно переводим в limited
+        # BT.709 и тегируем, иначе плееры показывают вымытую/битую картинку
+        vf = "scale=in_range=full:out_range=limited:out_color_matrix=bt709,format=nv12,hwupload" \
+            if self.encoder == "h264_vaapi" else \
+            "scale=in_range=full:out_range=limited:out_color_matrix=bt709,format=yuv420p"
+        cmd += ["-vf", vf,
+                "-color_range", "tv", "-colorspace", "bt709",
+                "-color_trc", "bt709", "-color_primaries", "bt709",
                 "-r", str(self.fps), "-frames:v", str(self.total_frames), "-an"]
         if self.encoder == "h264_vaapi":
-            cmd += ["-c:v", "h264_vaapi"]
+            cmd += ["-c:v", "h264_vaapi", "-profile:v", "high"]
         else:
             cmd += ["-c:v", "libx264", "-preset", "superfast", "-profile:v", "high"]
         cmd += ["-b:v", str(self.bitrate), "-maxrate", str(self.bitrate),
@@ -228,6 +268,19 @@ class Session:
             tail = self.log_tail()
             self.cleanup()
             raise RuntimeError("ffmpeg не собрал файл. " + tail)
+        # не отдаём битое: кадров в файле должно быть ровно столько, сколько
+        # рендерили; расхождение = энкодер/мукс сломался, честная ошибка
+        got = count_video_frames(self.output_path)
+        if got != -1 and abs(got - self.total_frames) > 1:
+            tail = self.log_tail()
+            try:
+                self.output_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.cleanup()
+            raise RuntimeError(
+                f"готовый файл битый: кадров {got} из {self.total_frames} "
+                f"(энкодер {self.encoder}). " + tail)
         result = {
             "ok": True,
             "file": self.output_path.name,
