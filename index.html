@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Shorts Залипалки — редактор</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
-<link rel="stylesheet" href="style.css?v=11">
+<link rel="stylesheet" href="style.css?v=12">
 </head>
 <body>
 <header class="topbar">
@@ -191,7 +191,8 @@
         <h2>Экспорт из браузера</h2>
         <label class="fld"><span>Движок экспорта</span>
           <select id="expEngine">
-            <option value="fast" selected>⚡ Быстрый (WebCodecs, MP4)</option>
+            <option value="auto" selected>🤖 Авто (быстрый, если он реально быстрее)</option>
+            <option value="fast">⚡ Быстрый (WebCodecs, MP4)</option>
             <option value="realtime">Обычный (реальное время)</option>
           </select>
         </label>
@@ -205,14 +206,20 @@
         </label>
         <p class="hint" id="formatHint"></p>
         <label class="fld"><span>Кадров в секунду</span>
-          <select id="expFps"><option value="30">30 fps</option><option value="60">60 fps</option></select>
+          <select id="expFps"><option value="30" selected>30 fps (рекомендуется)</option><option value="60">60 fps (вдвое дольше экспорт)</option></select>
         </label>
         <label class="fld"><span>Битрейт видео</span>
           <select id="expBitrate">
-            <option value="8000000">8 Мбит/с</option>
-            <option value="12000000" selected>12 Мбит/с</option>
+            <option value="8000000" selected>8 Мбит/с (хватает для Shorts)</option>
+            <option value="12000000">12 Мбит/с</option>
             <option value="20000000">20 Мбит/с</option>
             <option value="40000000">40 Мбит/с</option>
+          </select>
+        </label>
+        <label class="fld"><span>Качество залипалки в экспорте</span>
+          <select id="expFxQuality">
+            <option value="fast" selected>Быстро (без тяжёлых теней, выглядит почти так же)</option>
+            <option value="full">Полное свечение (медленнее)</option>
           </select>
         </label>
         <label class="check"><input type="checkbox" id="expAudio" checked> Со звуком исходного видео</label>
@@ -241,7 +248,7 @@
 <div id="saveResult" class="save-result" hidden></div>
 <div id="toast" class="toast" hidden></div>
 
-<script src="effects.js?v=11"></script>
-<script src="app.js?v=11"></script>
+<script src="effects.js?v=12"></script>
+<script src="app.js?v=12"></script>
 </body>
 </html>

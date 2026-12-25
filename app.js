@@ -23,6 +23,7 @@
     safeZones: false,
     soundOn: true, soundVol: 35, soundSet: 'soft',
     previewQuality: 'balanced', // fast | balanced | quality, экспорт всегда 1080×1920
+    expFxQuality: 'fast', // fast = без тяжёлых теней эффекта, full = полное свечение
     mutateOn: true, mutateEvery: 30,
     banners: [],        // {id,name,kind,el,url,x,y,w,opacity,start,end}
     exporting: false,
@@ -89,9 +90,20 @@
       detail: base.detail * (degradeLevel >= 1 ? 0.7 : 1) * (degradeLevel >= 2 ? 0.6 : 1),
     });
   }
+  // Качество эффекта в экспорте. Полные тени (shadowBlur) в 1080×1920 стоят
+  // 30+ мс на кадр (замер: побег из колец 31 мс, гонка 36 мс) против 4–7 мс
+  // без них, а визуально спрайты с запечённым свечением почти те же.
+  // Поэтому по умолчанию экспорт без тяжёлых теней, полное свечение — опция.
+  const EXPORT_FX_PERF = {
+    fast: { glowScale: 0.45, particleCap: 420, particleScale: 0.85, trailMax: 14, ballScale: 0.85, detail: 0.85 },
+    full: null, // setPerf(null) = максимум: glow, частицы, трейлы
+  };
+  function applyExportPerf() {
+    window.FX.setPerf(EXPORT_FX_PERF[state.expFxQuality] || EXPORT_FX_PERF.fast);
+  }
   function applyFullSize() {
     if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
-    window.FX.setPerf(null); // экспорт: полный glow, частицы и трейлы
+    applyExportPerf();
   }
 
   /* ---------- утилиты ---------- */
@@ -113,12 +125,13 @@
   /* ---------- настройки: сохранение ---------- */
   const SETTING_KEYS = ['effectOn','effect','zoneH','count','spiralMult','speed','size','zoneAlpha','color1','color2','fxBg',
     'bgMode','bgColor','vidScale','vidX','vidY','fitMode','title','titleSize','titleColor','titleBg','titleBgOn','watermark',
-    'soundOn','soundVol','soundSet','mutateOn','mutateEvery','previewQuality'];
+    'soundOn','soundVol','soundSet','mutateOn','mutateEvery','previewQuality','expFxQuality'];
   function collectSettings() {
     const o = {};
     SETTING_KEYS.forEach(k => { o[k] = state[k]; });
     o.expFps = $('expFps').value; o.expBitrate = $('expBitrate').value; o.expFormat = $('expFormat').value;
     o.expEngine = $('expEngine').value;
+    o.settingsV2 = true; // после миграции дефолты экспорта не сбрасываем
     return o;
   }
   function applySettings(o) {
@@ -128,10 +141,21 @@
     if (!PREVIEW_QUALITY[state.previewQuality]) state.previewQuality = 'balanced';
     // старые пресеты могли ссылаться на удалённые эффекты
     if (!window.FX.list.some(f => f.id === state.effect)) state.effect = 'ring-escape';
-    if (o.expFps) $('expFps').value = o.expFps;
-    if (o.expBitrate) $('expBitrate').value = o.expBitrate;
+    if (!['fast', 'full'].includes(state.expFxQuality)) state.expFxQuality = 'fast';
+    if (o.settingsV2) {
+      if (o.expFps) $('expFps').value = o.expFps;
+      if (o.expBitrate) $('expBitrate').value = o.expBitrate;
+      if (o.expEngine) $('expEngine').value = o.expEngine;
+    } else {
+      // Миграция старых настроек: раньше сохранялись 60 fps и «быстрый»
+      // движок без аппаратного энкодера — экспорт шёл 0.4× и вешал UI.
+      // Сбрасываем на разумные дефолты: 30 fps, авто-движок, 8 Мбит/с.
+      // Дальше выбор пользователя сохраняется как обычно.
+      $('expFps').value = '30';
+      $('expBitrate').value = '8000000';
+      $('expEngine').value = 'auto';
+    }
     if (o.expFormat) $('expFormat').value = o.expFormat;
-    if (o.expEngine) $('expEngine').value = o.expEngine;
     syncUIFromState();
     updateEngineHint();
   }
@@ -243,6 +267,7 @@
     $('mutateOn').checked = state.mutateOn;
     $('mutateEvery').value = String(state.mutateEvery);
     $('previewQuality').value = state.previewQuality;
+    if ($('expFxQuality')) $('expFxQuality').value = state.expFxQuality;
     if (!state.exporting) applyPreviewSize();
     buildEffectsGrid();
   }
@@ -642,7 +667,10 @@
         if (blurCanvas.width !== bw || blurCanvas.height !== bh) {
           blurCanvas.width = bw; blurCanvas.height = bh; blurKey = '';
         }
-        if (src || key !== blurKey) {
+        // в экспорте блюр-фон обновляем каждый 3-й кадр: размытый фон на
+        // 10 fps неотличим, а декод+фильтр на каждый кадр не бесплатны
+        const blurStale = src ? (src.frameIndex === undefined || src.frameIndex % 3 === 0 || blurKey !== 'src') : key !== blurKey;
+        if (blurStale) {
           blurKey = key;
           const bc = blurCanvas.getContext('2d');
           bc.filter = 'brightness(0.62) saturate(1.25)';
@@ -652,7 +680,7 @@
         }
         ctx.save();
         ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = forExport ? 'high' : 'medium';
+        ctx.imageSmoothingQuality = 'medium'; // фон размыт, high тут только жрёт CPU
         ctx.drawImage(blurCanvas, 0, 0, W, vidH);
         ctx.restore();
       } else if (state.bgMode === 'color') {
@@ -720,7 +748,9 @@
       ctx.save();
       ctx.font = '700 44px Arial';
       ctx.textAlign = 'right';
-      ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 10;
+      if (!forExport || state.expFxQuality === 'full') {
+        ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 10;
+      }
       ctx.fillStyle = 'rgba(255,255,255,0.92)';
       const yPos = state.effectOn ? vidH - 34 : H - 210;
       ctx.fillText(state.watermark.trim(), W - 34, yPos);
@@ -764,7 +794,7 @@
       roundRectPath((W - widest) / 2 - 36, top - 22, widest + 72, blockH + 44, 28);
       ctx.fill();
       ctx.globalAlpha = 1;
-    } else {
+    } else if (state.expFxQuality === 'full') {
       ctx.shadowColor = 'rgba(0,0,0,0.85)'; ctx.shadowBlur = 14;
     }
     ctx.fillStyle = state.titleColor;
@@ -1370,7 +1400,7 @@
     }
     const mime = pickMime();
     if (!mime) { toast('Браузер не поддерживает запись видео. Нужен Chrome/Edge'); return false; }
-    const fps = +$('expFps').value;
+    const fps = +$('expFps').value || 30;
     applyFullSize(); // запись только в 1080×1920, предпросмотр уменьшен
     const stream = canvas.captureStream(fps);
     // звук: микс исходника и синтеза залипалки одной дорожкой
@@ -1403,15 +1433,34 @@
     video.muted = false;
     video.currentTime = state.trimStart;
     await new Promise(res => { video.onseeked = res; setTimeout(res, 700); });
-    rec.start(250);
+    // play() может отклониться без жеста пользователя (в авто-режиме жест
+    // клика успевает протухнуть за время замера быстрого движка). Раньше
+    // экспорт в этом месте молча висел на 0% навсегда.
     await video.play().catch(() => {});
+    if (video.paused) {
+      video.muted = true;
+      await video.play().catch(() => {});
+      if (!video.paused) toast('⚠ Браузер не дал играть со звуком, экспортирую без звука исходника', 7000);
+    }
+    if (video.paused) {
+      state.exporting = false;
+      applyPreviewSize();
+      $('exportBar').hidden = true;
+      updateExportButtons();
+      q.status = 'ошибка экспорта'; renderQueue();
+      toast('⚠ Видео не запустилось для экспорта. Нажми «Играть», потом экспорт ещё раз.');
+      return false;
+    }
+    state.playing = true;
+    rec.start(250);
 
     const total = trimEndEff() - state.trimStart;
     await new Promise(res => {
       const iv = setInterval(() => {
         const p = progress();
         $('exportFill').style.width = Math.round(p * 100) + '%';
-        $('exportText').textContent = `Экспорт «${q.name}»: ${Math.round(p * 100)}% из ${fmt(total)} сек`;
+        $('exportText').textContent =
+          `Экспорт «${q.name}»: ${Math.round(p * 100)}% · осталось ~${Math.max(0, Math.ceil(total * (1 - p)))} сек · скорость 1.0×`;
         if (exportCancel || video.currentTime >= trimEndEff() - 0.04 || video.ended) {
           clearInterval(iv); res();
         }
@@ -1493,16 +1542,40 @@
     return MB.canEncodeAudio('aac');
   }
   function updateEngineHint() {
-    const fast = $('expEngine').value === 'fast';
+    const engine = $('expEngine').value;
     const ok = fastExportSupported();
-    $('engineHint').textContent = !fast
+    $('engineHint').textContent = engine === 'realtime'
       ? 'Обычный движок пишет в реальном времени: ролик на 40 секунд пишется 40 секунд. Вкладку не сворачивать.'
-      : ok
-        ? '⚡ Покадровый рендер через WebCodecs: обычно в разы быстрее реального времени, на выходе всегда MP4 (H.264 + AAC). Вкладку можно не держать на виду, но не закрывай её.'
-        : '⚠ Этот браузер не умеет WebCodecs (нужен Chrome/Edge и localhost или https). Быстрый экспорт сам откатится на обычный, в реальном времени.';
-    $('expFormat').disabled = fast;
-    $('formatHint').style.opacity = fast ? '0.45' : '';
+      : !ok
+        ? '⚠ Этот браузер не умеет WebCodecs (нужен Chrome/Edge и localhost или https). Экспорт сам откатится на обычный, в реальном времени.'
+        : engine === 'auto'
+          ? '🤖 Авто: сначала замеряю скорость быстрого движка на первых кадрах. Если он медленнее реального времени (нет аппаратного энкодера), сам переключаюсь на обычный, чтобы не ждать в 2–3 раза дольше ролика.'
+          : '⚡ Покадровый рендер через WebCodecs, на выходе MP4 (H.264 + AAC). Быстрее реального времени только с аппаратным энкодером; без него может быть медленнее обычного движка, скорость покажу в первые секунды.';
+    $('expFormat').disabled = engine !== 'realtime';
+    $('formatHint').style.opacity = engine !== 'realtime' ? '0.45' : '';
   }
+
+  // Есть ли аппаратный H.264-энкодер на 1080×1920. prefer-hardware без
+  // железа Chrome честно отклоняет в isConfigSupported (проверено), а вот
+  // слепо передавать его в энкодер нельзя — кодек закроется с ошибкой.
+  let encoderProbeCache = null;
+  async function pickHardwareAcceleration(MB, bitrate) {
+    if (encoderProbeCache) return encoderProbeCache;
+    let hw = 'no-preference';
+    try {
+      const okHw = await MB.canEncodeVideo('avc', {
+        width: W, height: H, bitrate,
+        hardwareAcceleration: 'prefer-hardware', latencyMode: 'realtime',
+      });
+      if (okHw) hw = 'prefer-hardware';
+    } catch (e) { /* старый mediabunny/браузер — остаёмся на no-preference */ }
+    encoderProbeCache = hw;
+    return hw;
+  }
+  // в авто-режиме один раз узнали, что быстрый движок медленный, —
+  // в пакетном экспорте не замеряем заново на каждом файле
+  let fastTooSlow = false;
+  let lastFastProbe = null; // {speedX, etaSec} для честного сообщения
 
   function seekTo(el, t) {
     return new Promise(res => {
@@ -1785,18 +1858,44 @@
     return off.startRendering();
   }
 
-  // возвращает true/false, либо null = быстрый движок недоступен, нужен фолбэк
-  async function exportOneFast(index) {
+  // возвращает entry/false, null = быстрый движок недоступен,
+  // 'slow' = замер показал скорость ниже реального времени (авто-режим)
+  async function exportOneFast(index, opts) {
+    const auto = !!(opts && opts.auto);
     const q = state.queue[index];
     if (!q) return false;
     if (!fastExportSupported()) return null;
+    // Предпросмотр останавливаем сразу, до загрузки библиотек и декодеров:
+    // loop() при fastExporting не рисует вообще, видео и баннеры на паузе.
+    // Раньше подготовка шла параллельно с предпросмотром, а видимый канвас
+    // раздувался до 1080×1920 и композитился поверх экспорта.
+    state.exporting = true;
+    state.fastExporting = true;
+    exportCancel = false;
+    pauseVideo();
+    state.banners.forEach(b => { if (b.kind === 'video') b.el.pause(); });
+    updateExportButtons();
+    $('exportBar').hidden = false;
+    $('exportFill').style.width = '0%';
+    $('exportText').textContent = '⚡ Подготовка экспорта… предпросмотр остановлен';
+    const bail = value => {
+      state.exporting = false;
+      state.fastExporting = false;
+      applyPreviewSize();
+      $('exportBar').hidden = true;
+      updateExportButtons();
+      return value;
+    };
     let MB;
-    try { MB = await loadMediabunny(); } catch (e) { return null; }
-    if (!MB) return null;
-    const fps = +$('expFps').value;
+    try { MB = await loadMediabunny(); } catch (e) { return bail(null); }
+    if (!MB) return bail(null);
+    const fps = +$('expFps').value || 30;
     const bitrate = +$('expBitrate').value;
-    const canAvc = await MB.canEncodeVideo('avc', { width: W, height: H, bitrate });
-    if (!canAvc) return null;
+    const hardwareAcceleration = await pickHardwareAcceleration(MB, bitrate);
+    const canAvc = await MB.canEncodeVideo('avc', {
+      width: W, height: H, bitrate, hardwareAcceleration, latencyMode: 'realtime',
+    });
+    if (!canAvc) return bail(null);
     const wantAudio = $('expAudio').checked || (state.soundOn && state.effectOn);
     let canAac = false;
     if (wantAudio) canAac = await ensureAacEncoder(MB);
@@ -1808,30 +1907,25 @@
         check();
       });
     }
-    pauseVideo();
     const trimStart = state.trimStart;
     const trimEnd = trimEndEff();
     const totalDur = trimEnd - trimStart;
-    if (!(totalDur > 0.05)) { toast('Слишком короткий отрезок для экспорта'); return false; }
+    if (!(totalDur > 0.05)) { toast('Слишком короткий отрезок для экспорта'); return bail(false); }
     const totalFrames = Math.max(1, Math.round(totalDur * fps));
     const timestamps = [];
     for (let i = 0; i < totalFrames; i++) timestamps.push(trimStart + i / fps);
-
-    state.exporting = true;
-    state.fastExporting = true;
-    exportCancel = false;
-    updateExportButtons();
-    $('exportBar').hidden = false;
     q.status = 'быстрый экспорт…'; renderQueue();
 
     // снимок состояния, которое мутации/эффект изменят за экспорт
     const savedColors = [state.color1, state.color2, state.fxBg];
     const savedMut = { timer: mutateTimer, factor: mutateSpeedFactor, target: mutateSpeedTarget, mix: colorMix };
     let source = null, output = null, bannerPrep = null;
-    // рендерим в OffscreenCanvas: без композитинга видимого предпросмотра
-    applyFullSize();
+    // рендерим в OffscreenCanvas, видимый канвас НЕ трогаем: он остаётся
+    // уменьшенным предпросмотром и не композитится в полном размере
+    applyExportPerf();
     const exportCanvas = typeof OffscreenCanvas !== 'undefined'
       ? new OffscreenCanvas(W, H) : canvas;
+    if (exportCanvas === canvas) applyFullSize();
     const prevCtx = ctx;
     if (exportCanvas !== canvas) ctx = exportCanvas.getContext('2d', { alpha: false });
     const fxEvents = [];
@@ -1852,6 +1946,8 @@
       });
       const videoSource = new MB.CanvasSource(exportCanvas, {
         codec: 'avc', bitrate, keyFrameInterval: 2,
+        hardwareAcceleration,
+        latencyMode: 'realtime', // без lookahead: быстрее, качество на шортсах то же
       });
       output.addVideoTrack(videoSource, { frameRate: fps });
       let audioSource = null;
@@ -1885,6 +1981,13 @@
       };
       let nextFrPromise = source.prefetch ? startNext(0) : null;
       let lastYield = performance.now(), lastProgress = 0;
+      // Бенчмарк первых кадров: скорость меряем после прогрева энкодера
+      // (метка на 6-м кадре), решение — как только набралось ~1.2 сек
+      // замеров, а не на 47%. В авто-режиме медленный быстрый движок
+      // бросаем и уходим в обычный (ровно реальное время).
+      let probeMark = null, probeDecided = false, slowAbort = false;
+      const yieldMain = () => (window.scheduler && scheduler.yield)
+        ? scheduler.yield() : new Promise(r => setTimeout(r, 0));
       for (let i = 0; i < totalFrames; i++) {
         if (exportCancel) break;
         curFrameT = i / fps;
@@ -1903,32 +2006,53 @@
         stepMutations(1 / fps);
         fxTime += (1 / fps) * state.speed * mutateSpeedFactor;
         drawFrame(true, {
-          w: fr.w, h: fr.h, t: curFrameT,
+          w: fr.w, h: fr.h, t: curFrameT, frameIndex: i,
           progress: totalFrames > 1 ? i / (totalFrames - 1) : 0,
           drawTo: fr.drawTo, bannerDrawables,
         });
         const addPromise = videoSource.add(curFrameT, 1 / fps);
         addPromise.catch(() => {});
         pendingAdds.push(addPromise);
-        if (pendingAdds.length >= 3) await pendingAdds.shift();
-        // не держим главный поток: каждые ~50 мс отдаём управление,
+        if (pendingAdds.length >= 2) await pendingAdds.shift();
+        // не держим главный поток: каждые ~32 мс отдаём управление,
         // иначе окно помечается «не отвечает» на длинном экспорте
-        if (performance.now() - lastYield > 50) {
+        if (performance.now() - lastYield > 32) {
           lastYield = performance.now();
-          await new Promise(r => setTimeout(r, 0));
+          await yieldMain();
         }
-        if (performance.now() - lastProgress > 250 || i === totalFrames - 1) {
+        const done = i + 1;
+        const elapsed = (performance.now() - t0) / 1000;
+        if (!probeMark && done >= 6) probeMark = { done, elapsed };
+        // честная скорость по кадрам после прогрева, а не средняя с нуля
+        const speedX = probeMark && elapsed > probeMark.elapsed
+          ? ((done - probeMark.done) / fps) / (elapsed - probeMark.elapsed) : 0;
+        if (!probeDecided && probeMark && elapsed - probeMark.elapsed >= 1.2 && done >= 14) {
+          probeDecided = true;
+          const etaSec = speedX > 0 ? (totalFrames - done) / fps / speedX : Infinity;
+          lastFastProbe = { speedX, etaSec, hardwareAcceleration };
+          if (speedX < 0.95 && totalDur > 8) {
+            if (auto) { slowAbort = true; break; }
+            toast(`⚠ Быстрый движок идёт ${speedX.toFixed(1)}×, медленнее реального времени` +
+              (hardwareAcceleration !== 'prefer-hardware' ? ' (аппаратного энкодера нет)' : '') +
+              `. Осталось ~${Math.ceil(etaSec)} сек, обычным движком было бы ~${Math.ceil(totalDur)} сек. ` +
+              'Продолжаю, потому что движок выбран вручную; в режиме «Авто» переключился бы сам.', 9000);
+          }
+        }
+        if (performance.now() - lastProgress > 400 || i === totalFrames - 1) {
           lastProgress = performance.now();
-          const done = i + 1;
-          const elapsed = (performance.now() - t0) / 1000;
-          const eta = done > 0 ? elapsed / done * (totalFrames - done) : 0;
-          const speedX = elapsed > 0.2 ? (done / fps) / elapsed : 0;
+          const eta = speedX > 0 ? (totalFrames - done) / fps / speedX : 0;
           $('exportFill').style.width = Math.round(done / totalFrames * 100) + '%';
           $('exportText').textContent =
             `⚡ Быстрый экспорт «${q.name}»: ${Math.round(done / totalFrames * 100)}% · кадр ${done}/${totalFrames}` +
             (eta > 1 ? ` · осталось ~${Math.ceil(eta)} сек` : '') +
-            (speedX > 0 ? ` · скорость ${speedX.toFixed(1)}×` : '');
+            (speedX > 0 ? ` · скорость ${speedX.toFixed(1)}×` : ' · замеряю скорость…');
         }
+      }
+      if (slowAbort) {
+        await Promise.allSettled(pendingAdds);
+        await output.cancel().catch(() => {});
+        fastTooSlow = true;
+        return 'slow';
       }
       fxSoundSink = null;
       if (exportCancel) {
@@ -1957,7 +2081,10 @@
       q.status = entry.status === 'error' ? '⚠ не сохранено' : 'готово ✓ MP4 ⚡';
       renderQueue();
       if (entry.status !== 'error') {
-        toast(`⚡ Экспорт за ${took.toFixed(1)} сек, в ${(totalDur / Math.max(took, 0.01)).toFixed(1)}× быстрее реального времени`);
+        const x = totalDur / Math.max(took, 0.01);
+        toast(x >= 1
+          ? `⚡ Экспорт за ${took.toFixed(1)} сек, в ${x.toFixed(1)}× быстрее реального времени`
+          : `⚡ Экспорт за ${took.toFixed(1)} сек, скорость ${x.toFixed(1)}× (медленнее реального времени, обычным движком было бы ~${Math.ceil(totalDur)} сек)`);
       }
       return entry;
     } catch (e) {
@@ -1987,10 +2114,20 @@
 
   async function exportOne(index, inBatch) {
     if (!inBatch) await ensureSaveReady();
-    if ($('expEngine').value === 'fast') {
-      const ok = await exportOneFast(index);
-      if (ok !== null) return ok;
-      toast('⚡ WebCodecs недоступен в этом браузере, экспортирую обычным движком в реальном времени');
+    const engine = $('expEngine').value;
+    if (engine === 'auto' && fastTooSlow) {
+      // уже замеряли в этом сеансе: быстрый медленнее обычного
+      return exportOneRealtime(index);
+    }
+    if (engine === 'fast' || engine === 'auto') {
+      const ok = await exportOneFast(index, { auto: engine === 'auto' });
+      if (ok === 'slow') {
+        const p = lastFastProbe || {};
+        toast(`🤖 Быстрый движок замерен: ${(p.speedX || 0).toFixed(1)}×, медленнее реального времени` +
+          (p.hardwareAcceleration !== 'prefer-hardware' ? ' (аппаратного энкодера нет)' : '') +
+          `. Переключаюсь на обычный движок, он идёт ровно в реальном времени.`, 8000);
+      } else if (ok !== null) return ok;
+      else toast('⚡ WebCodecs недоступен в этом браузере, экспортирую обычным движком в реальном времени');
     }
     return exportOneRealtime(index);
   }
@@ -2152,10 +2289,11 @@
     $('btnAddBanner').onclick = () => $('bannerInput').click();
     $('bannerInput').onchange = e => { addBanners(e.target.files); e.target.value = ''; };
 
-    $('expEngine').onchange = () => { updateEngineHint(); autosave(); };
+    $('expEngine').onchange = () => { fastTooSlow = false; updateEngineHint(); autosave(); };
     $('expFormat').onchange = () => { updateFormatHint(); autosave(); };
-    $('expFps').onchange = autosave;
+    $('expFps').onchange = () => { fastTooSlow = false; autosave(); };
     $('expBitrate').onchange = autosave;
+    $('expFxQuality').onchange = e => { state.expFxQuality = e.target.value; fastTooSlow = false; autosave(); };
     $('btnExport').onclick = () => exportOne(state.current);
     $('btnExport2').onclick = () => exportOne(state.current);
     $('btnExportAll').onclick = exportAll;
