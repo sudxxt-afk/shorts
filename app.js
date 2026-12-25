@@ -213,7 +213,7 @@
     if (!['fast', 'full'].includes(state.expFxQuality)) state.expFxQuality = 'fast';
     if (o.settingsV2) {
       $('expFps').value = String(o.expFps) === '60' ? '60' : '30'; // только 30/60, никакого авто-24
-      if (o.expBitrate) $('expBitrate').value = o.expBitrate;
+      if (o.expBitrate) $('expBitrate').value = String(Math.min(12000000, +o.expBitrate || 8000000));
       if (o.expEngine) $('expEngine').value = o.expEngine;
     } else {
       // Миграция старых настроек: раньше сохранялись 60 fps и «быстрый»
@@ -1546,6 +1546,33 @@
   }
 
   /* ---------- экспорт ---------- */
+  // Потолок битрейта 12 Мбит/с во всех движках: раньше в списке были
+  // 20/40 Мбит/с и сохранённое значение могло дать огромный файл.
+  function exportBitrate() {
+    const v = +$('expBitrate').value || 8000000;
+    return Math.max(1000000, Math.min(12000000, v));
+  }
+  // Проверка готового файла браузерных движков: MediaRecorder/WebCodecs
+  // иногда пишут битую длительность в метаданных (галерея показывает
+  // 3 секунды вместо минуты). Такой файл не сохраняем молча.
+  function probeBlobDuration(blob) {
+    return new Promise(res => {
+      const url = URL.createObjectURL(blob);
+      const v = document.createElement('video');
+      const done = d => { URL.revokeObjectURL(url); res(d); };
+      const to = setTimeout(() => done(null), 4000);
+      v.preload = 'metadata';
+      v.onloadedmetadata = () => { clearTimeout(to); done(isFinite(v.duration) ? v.duration : null); };
+      v.onerror = () => { clearTimeout(to); done(null); };
+      v.src = url;
+    });
+  }
+  async function checkExportDuration(blob, expectDur) {
+    const d = await probeBlobDuration(blob);
+    if (d === null || !(expectDur > 0)) return null; // длительность не читается — не блокируем
+    if (Math.abs(d - expectDur) > Math.max(1, expectDur * 0.05)) return d;
+    return null;
+  }
   function pickMime() {
     const want = $('expFormat').value;
     // ВАЖНО: голый 'video/mp4' в Chromium на Linux пишется VP9 — программный
@@ -1673,7 +1700,7 @@
     try {
       rec = new MediaRecorder(stream, {
         mimeType: mime,
-        videoBitsPerSecond: Math.round(+$('expBitrate').value * (scale < 1 ? 0.55 : 1)),
+        videoBitsPerSecond: Math.round(exportBitrate() * (scale < 1 ? 0.55 : 1)),
         audioBitsPerSecond: 192000,
       });
     } catch (e) {
@@ -1765,6 +1792,13 @@
       return false;
     }
     const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+    const badDur = await checkExportDuration(blob, total);
+    if (badDur !== null) {
+      setQueueError(q, `браузер записал файл с битой длительностью: ${badDur.toFixed(1)} сек вместо ${total.toFixed(1)}`,
+        'mimeType: ' + mime + '. Экспортируй движком ffmpeg (python3 server.py), там длительность проверяется на сервере.');
+      showExportError(q);
+      return false;
+    }
     const entry = await saveExportBlob(blob, q.name, ext, total);
     const expectFrames = Math.round(total * fps);
     const dropPct = expectFrames ? Math.round(rtExport.dropped / expectFrames * 100) : 0;
@@ -2203,7 +2237,7 @@
     try { MB = await loadMediabunny(); } catch (e) { lastFastError = 'не загрузилась библиотека mediabunny: ' + errText(e); return bail(null); }
     if (!MB) { lastFastError = 'библиотека mediabunny недоступна'; return bail(null); }
     const fps = +$('expFps').value || 30;
-    const bitrate = +$('expBitrate').value;
+    const bitrate = exportBitrate();
     const hardwareAcceleration = await pickHardwareAcceleration(MB, bitrate);
     const canAvc = await MB.canEncodeVideo('avc', {
       width: W, height: H, bitrate, hardwareAcceleration, latencyMode: 'realtime',
@@ -2389,6 +2423,9 @@
       await output.finalize();
       const buffer = output.target.buffer;
       const blob = new Blob([buffer], { type: 'video/mp4' });
+      const badDur = await checkExportDuration(blob, totalDur);
+      if (badDur !== null) throw new Error(
+        `файл с битой длительностью: ${badDur.toFixed(1)} сек вместо ${totalDur.toFixed(1)}`);
       const took = (performance.now() - t0) / 1000;
       const entry = await saveExportBlob(blob, q.name, 'mp4', totalDur);
       q.status = entry.status === 'error' ? '⚠ не сохранено' : 'готово ✓ MP4 ⚡';
@@ -2489,7 +2526,7 @@
     let MB = null;
     try { MB = await loadMediabunny(); } catch (e) { /* seek-фолбэк ниже */ }
     const fps = +$('expFps').value === 60 ? 60 : 30;
-    const bitrate = +$('expBitrate').value;
+    const bitrate = exportBitrate();
     if (index !== state.current) {
       loadVideo(index);
       await new Promise(res => {

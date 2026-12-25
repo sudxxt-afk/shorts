@@ -103,6 +103,37 @@ def count_video_frames(path):
         return -1
 
 
+
+def probe_media(path):
+    """Длительность/кадры/битрейт готового файла для валидации."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe or not path:
+        return None
+    try:
+        r = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries",
+             "format=duration,size,bit_rate:stream=codec_type,duration,nb_frames,avg_frame_rate",
+             "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=120)
+        data = json.loads(r.stdout or "{}")
+        fmt = data.get("format") or {}
+        streams = data.get("streams") or []
+        video = next((x for x in streams if x.get("codec_type") == "video"), {})
+        audio = next((x for x in streams if x.get("codec_type") == "audio"), {})
+        def num(v):
+            try: return float(v)
+            except (TypeError, ValueError): return None
+        return {
+            "duration": num(fmt.get("duration")),
+            "video_duration": num(video.get("duration")),
+            "audio_duration": num(audio.get("duration")),
+            "frames": int(video["nb_frames"]) if str(video.get("nb_frames", "")).isdigit() else count_video_frames(path),
+            "bit_rate": num(fmt.get("bit_rate")),
+            "size": int(fmt["size"]) if str(fmt.get("size", "")).isdigit() else None,
+        }
+    except Exception:
+        return None
+
 def sanitize_filename(name, fallback="shorts.mp4"):
     name = Path(str(name or "")).name
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", name)
@@ -139,7 +170,7 @@ class Session:
     def __init__(self, cfg):
         self.id = uuid.uuid4().hex
         self.fps = 60 if int(cfg.get("fps", 30)) == 60 else 30
-        self.bitrate = max(1_000_000, min(60_000_000, int(cfg.get("bitrate", 8_000_000))))
+        self.bitrate = max(1_000_000, min(12_000_000, int(cfg.get("bitrate", 8_000_000))))  # потолок 12 Мбит/с: предсказуемый размер
         self.total_frames = max(1, int(cfg.get("totalFrames", 1)))
         self.duration = max(0.05, float(cfg.get("duration", self.total_frames / self.fps)))
         self.trim_start = max(0.0, float(cfg.get("trimStart", 0)))
@@ -184,9 +215,13 @@ class Session:
         cmd += ["-vf", vf,
                 "-color_range", "tv", "-colorspace", "bt709",
                 "-color_trc", "bt709", "-color_primaries", "bt709",
-                "-r", str(self.fps), "-frames:v", str(self.total_frames), "-an"]
+                "-fps_mode", "cfr", "-r", str(self.fps),
+                "-video_track_timescale", "90000",
+                "-frames:v", str(self.total_frames), "-an"]
         if self.encoder == "h264_vaapi":
-            cmd += ["-c:v", "h264_vaapi", "-profile:v", "high"]
+            # явный CBR: в auto-режиме часть Intel-драйверов игнорирует
+            # maxrate и пишет с огромным битрейтом
+            cmd += ["-c:v", "h264_vaapi", "-profile:v", "high", "-rc_mode", "CBR"]
         else:
             cmd += ["-c:v", "libx264", "-preset", "superfast", "-profile:v", "high"]
         cmd += ["-b:v", str(self.bitrate), "-maxrate", str(self.bitrate),
@@ -228,7 +263,9 @@ class Session:
         cmd += ["-filter_complex", ";".join(filters),
                 "-map", "0:v", "-map", "[a]",
                 "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-                "-ar", "48000", "-ac", "2", "-movflags", "+faststart",
+                "-ar", "48000", "-ac", "2", "-t", dur,
+                "-avoid_negative_ts", "make_zero",
+                "-movflags", "+faststart",
                 str(self.output_path)]
         with open(self.tmp / "ffmpeg-mux.log", "wb") as log:
             r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=log, timeout=600)
@@ -270,8 +307,21 @@ class Session:
             raise RuntimeError("ffmpeg не собрал файл. " + tail)
         # не отдаём битое: кадров в файле должно быть ровно столько, сколько
         # рендерили; расхождение = энкодер/мукс сломался, честная ошибка
-        got = count_video_frames(self.output_path)
+        info = probe_media(self.output_path)
+        got = info["frames"] if info else count_video_frames(self.output_path)
+        expect_dur = self.total_frames / self.fps
+        problems = []
         if got != -1 and abs(got - self.total_frames) > 1:
+            problems.append(f"кадров {got} из {self.total_frames}")
+        if info and info["duration"] is not None:
+            if abs(info["duration"] - expect_dur) > max(0.6, expect_dur * 0.02):
+                problems.append(
+                    f"длительность {info['duration']:.2f} сек вместо {expect_dur:.2f}")
+        if info and info["bit_rate"] and info["bit_rate"] > (self.bitrate + 192_000) * 1.35:
+            problems.append(
+                f"битрейт {info['bit_rate'] / 1e6:.1f} Мбит/с при заданных "
+                f"{self.bitrate / 1e6:.0f}")
+        if problems:
             tail = self.log_tail()
             try:
                 self.output_path.unlink(missing_ok=True)
@@ -279,8 +329,8 @@ class Session:
                 pass
             self.cleanup()
             raise RuntimeError(
-                f"готовый файл битый: кадров {got} из {self.total_frames} "
-                f"(энкодер {self.encoder}). " + tail)
+                "готовый файл битый: " + "; ".join(problems) +
+                f" (энкодер {self.encoder}). " + tail)
         result = {
             "ok": True,
             "file": self.output_path.name,
@@ -288,6 +338,8 @@ class Session:
             "encoder": self.encoder,
             "frames": self.frames_written,
             "fps": self.fps,
+            "duration": info["duration"] if info else expect_dur,
+            "bitRate": info["bit_rate"] if info else None,
             "download": "/exports/" + quote(self.output_path.name),
         }
         self.done = True
