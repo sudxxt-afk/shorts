@@ -196,3 +196,13 @@ input[type=range]{width:100%;accent-color:var(--accent);height:26px;cursor:point
 @media (max-width:640px){.save-result{right:12px;bottom:12px;padding:15px}.save-result h3{font-size:19px}}
 
 [hidden]{display:none!important}
+
+/* ошибка экспорта в очереди: причина и копирование деталей */
+.queue-item{flex-wrap:wrap}
+.queue-item.err{border-color:rgba(255,107,138,.85)}
+.queue-item .qerr{flex-basis:100%;color:#ff9db4;font-size:12px;line-height:1.45;word-break:break-word}
+.queue-item .qcopy{
+  flex-basis:100%;background:rgba(255,59,122,.14);border:1px solid rgba(255,107,138,.6);
+  color:#ffd7e2;border-radius:8px;padding:6px 9px;font-size:12px;font-weight:700;cursor:pointer;text-align:left;
+}
+.queue-item .qcopy:hover{border-color:#ff6b8a}

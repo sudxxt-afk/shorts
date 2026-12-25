@@ -95,7 +95,7 @@
   // без них, а визуально спрайты с запечённым свечением почти те же.
   // Поэтому по умолчанию экспорт без тяжёлых теней, полное свечение — опция.
   const EXPORT_FX_PERF = {
-    fast: { glowScale: 0.45, particleCap: 420, particleScale: 0.85, trailMax: 14, ballScale: 0.85, detail: 0.85 },
+    fast: { glowScale: 0, particleCap: 180, particleScale: 0.55, trailMax: 7, ballScale: 0.55, detail: 0.6 },
     full: null, // setPerf(null) = максимум: glow, частицы, трейлы
   };
   function applyExportPerf() {
@@ -114,6 +114,70 @@
     toast._t = setTimeout(() => { el.hidden = true; }, ms || 3400);
   }
   function fmt(n) { return (Math.round(n * 10) / 10).toFixed(1); }
+
+  /* ---------- ошибки экспорта: причина не теряется ----------
+     Раньше причина жила только во временном тосте, в очереди оставалось
+     голое «ошибка экспорта» и понять было нельзя. Теперь причина пишется
+     в очередь, показывается плашкой и копируется одной кнопкой. */
+  function errText(e) { return e && e.message ? e.message : String(e); }
+  function copyErrorDetails(q) {
+    const text = q.errorDetails || q.error || 'ошибка экспорта';
+    const done = () => toast('📋 Детали ошибки скопированы');
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+    } else fallbackCopy(text, done);
+  }
+  function fallbackCopy(text, done) {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done(); }
+    catch (e) { toast('Не удалось скопировать, причина: ' + text, 9000); }
+    ta.remove();
+  }
+  function setQueueError(q, reason, details) {
+    q.status = 'ошибка экспорта';
+    q.error = reason;
+    q.errorDetails = [
+      'Файл: ' + q.name,
+      'Причина: ' + reason,
+      details || '',
+      'Движок: ' + ($('expEngine') ? $('expEngine').value : '?') +
+        ', формат: ' + ($('expFormat') ? $('expFormat').value : '?') +
+        ', fps: ' + ($('expFps') ? $('expFps').value : '?') +
+        ', разрешение: ' + ($('expRes') ? $('expRes').value : '?'),
+      'Браузер: ' + navigator.userAgent,
+      'Время: ' + new Date().toLocaleString('ru-RU'),
+    ].filter(Boolean).join('\n');
+    renderQueue();
+  }
+  function clearQueueError(q) { q.error = ''; q.errorDetails = ''; }
+  function showExportError(q, title) {
+    const box = $('saveResult');
+    if (!box) return;
+    box.className = 'save-result err';
+    box.innerHTML = '';
+    const close = document.createElement('button');
+    close.className = 'close'; close.textContent = '✕'; close.title = 'Закрыть';
+    close.onclick = () => { box.hidden = true; };
+    const h = document.createElement('h3');
+    h.textContent = title || '⚠ Экспорт не удался';
+    const fileline = document.createElement('div');
+    fileline.className = 'fileline'; fileline.textContent = q.name;
+    const details = document.createElement('div');
+    details.className = 'details';
+    details.innerHTML = 'Причина: <b></b>';
+    details.querySelector('b').textContent = q.error || 'неизвестная ошибка';
+    const acts = document.createElement('div');
+    acts.className = 'acts';
+    const copy = document.createElement('button');
+    copy.className = 'btn primary';
+    copy.textContent = '📋 Копировать детали ошибки';
+    copy.onclick = () => copyErrorDetails(q);
+    acts.appendChild(copy);
+    box.append(close, h, fileline, details, acts);
+    box.hidden = false;
+  }
   function duration() { return isFinite(video.duration) ? video.duration : 0; }
   function trimEndEff() { return state.trimEnd > 0 ? state.trimEnd : duration(); }
   function progress() {
@@ -130,7 +194,7 @@
     const o = {};
     SETTING_KEYS.forEach(k => { o[k] = state[k]; });
     o.expFps = $('expFps').value; o.expBitrate = $('expBitrate').value; o.expFormat = $('expFormat').value;
-    o.expEngine = $('expEngine').value;
+    o.expEngine = $('expEngine').value; o.expRes = $('expRes') ? $('expRes').value : 'auto';
     o.settingsV2 = true; // после миграции дефолты экспорта не сбрасываем
     return o;
   }
@@ -156,6 +220,7 @@
       $('expEngine').value = 'auto';
     }
     if (o.expFormat) $('expFormat').value = o.expFormat;
+    if (o.expRes && $('expRes')) $('expRes').value = o.expRes;
     syncUIFromState();
     updateEngineHint();
   }
@@ -287,11 +352,22 @@
     wrap.innerHTML = '';
     state.queue.forEach((q, i) => {
       const d = document.createElement('div');
-      d.className = 'queue-item' + (i === state.current ? ' active' : '');
-      d.innerHTML = `<span>${i === state.current ? '▶' : '🎞'}</span><span class="nm"></span><span class="st">${q.status}</span><button title="Убрать">✕</button>`;
+      d.className = 'queue-item' + (i === state.current ? ' active' : '') + (q.error ? ' err' : '');
+      d.innerHTML = `<span>${i === state.current ? '▶' : '🎞'}</span><span class="nm"></span><span class="st"></span><button class="del" title="Убрать">✕</button>`;
       d.querySelector('.nm').textContent = q.name;
+      d.querySelector('.st').textContent = q.status;
+      if (q.error) {
+        const err = document.createElement('div');
+        err.className = 'qerr';
+        err.textContent = '⚠ ' + q.error;
+        const copy = document.createElement('button');
+        copy.className = 'qcopy';
+        copy.textContent = '📋 Копировать детали ошибки';
+        copy.onclick = ev => { ev.stopPropagation(); copyErrorDetails(q); };
+        d.append(err, copy);
+      }
       d.onclick = e => { if (e.target.tagName !== 'BUTTON') loadVideo(i); };
-      d.querySelector('button').onclick = () => {
+      d.querySelector('.del').onclick = () => {
         URL.revokeObjectURL(q.url);
         state.queue.splice(i, 1);
         if (state.current === i) { state.current = -1; video.removeAttribute('src'); video.load(); $('emptyHint').style.display = 'flex'; }
@@ -636,6 +712,10 @@
 
   /* ---------- отрисовка кадра ---------- */
   let fxTime = 0, lastTs = performance.now();
+  // обычный экспорт может рендерить в 720×1280 (лёгкий режим): логические
+  // координаты те же 1080×1920, физический канвас меньше, кадр дешевле
+  let rtExportScale = 1;
+  let drawCount = 0;
   // src (офлайн-экспорт): {w, h, t, progress, drawTo(ctx,dx,dy,dw,dh), bannerDrawables}
   // без src кадр берётся из предпросмотра (video + текущее время)
   const blurCanvas = document.createElement('canvas');
@@ -643,13 +723,17 @@
   function drawFrame(forExport, src) {
     // предпросмотр рисуем в уменьшенном разрешении (координаты логические
     // 1080×1920, канва физически меньше), экспорт — 1:1
-    const rs = (src || forExport) ? 1 : previewScale();
+    const rs = src ? 1 : forExport ? rtExportScale : previewScale();
+    drawCount++;
     ctx.setTransform(rs, 0, 0, rs, 0, 0);
     const zonePx = state.effectOn ? Math.round(H * state.zoneH / 100) : 0;
     const vidH = H - zonePx;
-    // фон
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, W, H);
+    // фон: полный чёрный заливаем только если его не перекроет блюр/цвет
+    // и зона эффекта, иначе это лишний overdraw на весь кадр
+    if (!(((src ? src.w : video.videoWidth) > 0) && (state.bgMode === 'blur' || state.bgMode === 'color') && zonePx > 0)) {
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, W, H);
+    }
     const vw = src ? src.w : video.videoWidth;
     const vh = src ? src.h : video.videoHeight;
     const hasVideo = src ? vw > 0 : (state.current >= 0 && vw > 0);
@@ -669,7 +753,8 @@
         }
         // в экспорте блюр-фон обновляем каждый 3-й кадр: размытый фон на
         // 10 fps неотличим, а декод+фильтр на каждый кадр не бесплатны
-        const blurStale = src ? (src.frameIndex === undefined || src.frameIndex % 3 === 0 || blurKey !== 'src') : key !== blurKey;
+        const blurStale = src ? (src.frameIndex === undefined || src.frameIndex % 3 === 0 || blurKey !== 'src')
+          : forExport ? (drawCount % 3 === 0 || blurKey === '') : key !== blurKey;
         if (blurStale) {
           blurKey = key;
           const bc = blurCanvas.getContext('2d');
@@ -680,7 +765,7 @@
         }
         ctx.save();
         ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'medium'; // фон размыт, high тут только жрёт CPU
+        ctx.imageSmoothingQuality = forExport ? 'low' : 'medium'; // фон размыт, high тут только жрёт CPU
         ctx.drawImage(blurCanvas, 0, 0, W, vidH);
         ctx.restore();
       } else if (state.bgMode === 'color') {
@@ -834,12 +919,60 @@
   }
 
   let lastRenderTs = 0, lastDomSync = 0;
+  // Пейсинг обычного экспорта: кадры рисуем строго по расписанию fps и
+  // отдаём в захват вручную (captureStream(0) + requestFrame), а не как
+  // получится. Иначе при дорогом кадре захват берёт дубли/пропуски и
+  // готовый файл дёргается. Тут же меряем реальный fps рендера.
+  const rtExport = {
+    active: false, fps: 30, nextAt: 0, lastDrawTs: 0,
+    drawn: 0, dropped: 0, emaFps: 0, track: null, canvas: null, lastCopy: 0,
+  };
   function loop(ts) {
     requestAnimationFrame(loop);
     if (state.fastExporting) { lastRenderTs = ts; return; } // кадр рисует экспорт
+    if (state.exporting && !rtExport.active) { lastRenderTs = ts; return; } // подготовка экспорта: предпросмотр не рисует в экспортный канвас
     if (document.hidden) { lastRenderTs = ts; return; }    // скрытая вкладка не рисует
     const q = PREVIEW_QUALITY[state.previewQuality];
-    const fpsCap = state.exporting ? Math.min(60, +$('expFps').value || 30) : q.fps;
+    if (rtExport.active) {
+      const interval = 1000 / rtExport.fps;
+      if (ts < rtExport.nextAt - 2) return; // ещё не время кадра
+      if (rtExport.nextAt && ts - rtExport.nextAt > interval) {
+        // отстали больше чем на кадр: честно считаем выпавшие, долг не копим
+        rtExport.dropped += Math.floor((ts - rtExport.nextAt) / interval);
+        rtExport.nextAt = ts;
+      }
+      rtExport.nextAt = (rtExport.nextAt || ts) + interval;
+      if (rtExport.lastDrawTs) {
+        const inst = 1000 / Math.max(1, ts - rtExport.lastDrawTs);
+        rtExport.emaFps = rtExport.emaFps ? rtExport.emaFps * 0.85 + inst * 0.15 : inst;
+      }
+      rtExport.lastDrawTs = ts;
+      lastRenderTs = ts;
+      const dt = 1 / rtExport.fps; // эффект шагает ровно, без прыжков при лагах
+      stepMutations(dt);
+      fxTime += dt * state.speed * mutateSpeedFactor;
+      drawFrame(true);
+      rtExport.drawn++;
+      if (rtExport.track && rtExport.track.requestFrame) {
+        try { rtExport.track.requestFrame(); } catch (e) {}
+      }
+      // предпросмотр обновляем редко и дёшево: экспортный канвас не видимый,
+      // не композитится каждый кадр и не конкурирует с захватом
+      if (rtExport.canvas && ts - rtExport.lastCopy > 600) {
+        rtExport.lastCopy = ts;
+        const pc = canvas.getContext('2d');
+        pc.setTransform(1, 0, 0, 1, 0, 0);
+        pc.drawImage(rtExport.canvas, 0, 0, canvas.width, canvas.height);
+      }
+      if (duration() && ts - lastDomSync > 250) {
+        lastDomSync = ts;
+        if (document.activeElement !== $('seek')) $('seek').value = video.currentTime;
+        $('timeCur').textContent = fmt(video.currentTime);
+      }
+      lastRafTs = ts;
+      return;
+    }
+    const fpsCap = q.fps;
     // пауза и эффект выключен: кадр статичен, перерисовка 5 раз/сек хватает
     // чтобы подхватить правки заголовка/баннеров, а не 60
     const idle = !state.playing && !state.effectOn && !state.exporting;
@@ -853,7 +986,7 @@
       video.currentTime = state.trimStart;
     }
     const drawT0 = performance.now();
-    drawFrame(state.exporting);
+    drawFrame(false);
     const drawMs = performance.now() - drawT0;
     // Адаптив по РЕАЛЬНОМУ интервалу кадров: JS-отрисовка может возвращаться
     // быстро, а растеризация/композитинг догоняют позже и вешают вкладку —
@@ -1370,27 +1503,59 @@
   /* ---------- экспорт ---------- */
   function pickMime() {
     const want = $('expFormat').value;
-    const mp4 = ['video/mp4;codecs="avc1.640028,mp4a.40.2"', 'video/mp4'];
+    // ВАЖНО: голый 'video/mp4' в Chromium на Linux пишется VP9 — программный
+    // энкодер 1080×1920 не тянет, кадры выпадают и файл дёргается (замер:
+    // 32 кадра на 6 сек вместо 180). Явно просим H.264 avc1, он в разы легче.
+    const mp4 = [
+      'video/mp4;codecs="avc1.640033"',
+      'video/mp4;codecs="avc1.640028"',
+      'video/mp4;codecs=avc1',
+      'video/mp4;codecs="avc1.42E01E"',
+    ];
     const webm = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
     const supported = list => list.find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
-    if (want === 'mp4') return supported(mp4) || null;
-    if (want === 'webm') return supported(webm) || null;
-    return supported(mp4) || supported(webm) || null;
+    if (want === 'mp4') return supported(mp4) || supported(webm) || supported(['video/mp4']) || null;
+    if (want === 'webm') return supported(webm) || supported(mp4) || null;
+    return supported(mp4) || supported(webm) || supported(['video/mp4']) || null;
   }
   function updateFormatHint() {
     const mime = pickMime();
-    const mp4ok = window.MediaRecorder && MediaRecorder.isTypeSupported('video/mp4');
+    const avcOk = window.MediaRecorder && MediaRecorder.isTypeSupported('video/mp4;codecs=avc1');
     $('formatHint').textContent = !window.MediaRecorder
       ? '⚠ Этот браузер не умеет MediaRecorder. Открой в Chrome или Edge.'
-      : mp4ok
-        ? '✓ Этот браузер умеет писать MP4 напрямую.'
-        : 'ℹ Этот браузер пишет WebM (Chrome на Linux обычно так). YouTube Shorts WebM принимает. Для MP4 открой в Edge или перекодируй ffmpeg.';
+      : avcOk
+        ? '✓ Обычный движок пишет MP4 (H.264), это самый лёгкий кодек для записи.'
+        : 'ℹ H.264 для записи недоступен, обычный движок пишет WebM. YouTube Shorts WebM принимает.';
     return mime;
   }
   let exportCancel = false;
+
+  // Замер стоимости кадра в заданном разрешении до записи: рисуем несколько
+  // кадров в экспортный канвас и меряем. Если кадр дороже бюджета fps,
+  // авто-режим уйдёт в 720×1280 вместо дёрганого файла.
+  function measureFrameCost(scale, fps) {
+    const prevCtx = ctx, prevScale = rtExportScale;
+    const c = document.createElement('canvas');
+    c.width = Math.round(W * scale); c.height = Math.round(H * scale);
+    ctx = c.getContext('2d', { alpha: false });
+    rtExportScale = scale;
+    applyExportPerf();
+    const times = [];
+    for (let i = 0; i < 7; i++) {
+      fxTime += 1 / fps;
+      const t0 = performance.now();
+      drawFrame(true);
+      times.push(performance.now() - t0);
+    }
+    ctx = prevCtx; rtExportScale = prevScale;
+    times.sort((a, b) => a - b);
+    return times[Math.floor(times.length / 2)]; // медиана, первый кадр с прогревом отброшен сортировкой
+  }
+
   async function exportOneRealtime(index) {
     const q = state.queue[index];
     if (!q) return false;
+    clearQueueError(q);
     if (index !== state.current) {
       loadVideo(index);
       await new Promise(res => {
@@ -1399,10 +1564,51 @@
       });
     }
     const mime = pickMime();
-    if (!mime) { toast('Браузер не поддерживает запись видео. Нужен Chrome/Edge'); return false; }
-    const fps = +$('expFps').value || 30;
-    applyFullSize(); // запись только в 1080×1920, предпросмотр уменьшен
-    const stream = canvas.captureStream(fps);
+    if (!mime) {
+      setQueueError(q, 'браузер не поддерживает запись видео (MediaRecorder недоступен)', 'Открой сайт в Chrome или Edge на localhost.');
+      showExportError(q);
+      return false;
+    }
+    let fps = +$('expFps').value || 30;
+    state.exporting = true; updateExportButtons(); // loop перестаёт рисовать предпросмотр
+    // разрешение: авто меряет кадр и выбирает плавное
+    const resMode = $('expRes') ? $('expRes').value : 'auto';
+    let scale = resMode === '720' ? 2 / 3 : 1;
+    let frameCostMs = 0;
+    if (resMode === 'auto') {
+      frameCostMs = measureFrameCost(1, fps);
+      // бюджет кадра с запасом на энкодер и декод видео
+      if (frameCostMs > 1000 / fps * 0.38) {
+        scale = 2 / 3;
+        const cost720 = measureFrameCost(scale, fps);
+        let fpsNote = '';
+        if (cost720 > 1000 / fps * 0.38 && fps > 24) {
+          // даже 720 не держит fps: ровные 24 fps плавнее, чем дёрганые 30
+          fps = 24;
+          fpsNote = ` Кадр в 720×1280 стоит ${Math.round(cost720)} мс, поэтому пишу ровные 24 fps.`;
+        }
+        toast(`🤖 Кадр в 1080×1920 стоит ${Math.round(frameCostMs)} мс, комп не держит ${+$('expFps').value || 30} fps. ` +
+          'Экспортирую в лёгком режиме 720×1280, файл будет плавным.' + fpsNote, 9000);
+      }
+    }
+    const expW = Math.round(W * scale), expH = Math.round(H * scale);
+    // отдельный невидимый канвас захвата: видимое предпросмотр не композитится
+    // в полном размере каждый кадр и не конкурирует с записью
+    const expCanvas = document.createElement('canvas');
+    expCanvas.width = expW; expCanvas.height = expH;
+    const prevCtx = ctx;
+    ctx = expCanvas.getContext('2d', { alpha: false });
+    rtExportScale = scale;
+    applyExportPerf();
+    let stream, track = null;
+    try {
+      stream = expCanvas.captureStream(0); // кадры отдаём вручную по расписанию
+      track = stream.getVideoTracks()[0];
+      if (!track || !track.requestFrame) throw new Error('нет requestFrame');
+    } catch (e) {
+      stream = expCanvas.captureStream(fps);
+      track = stream.getVideoTracks()[0] || null;
+    }
     // звук: микс исходника и синтеза залипалки одной дорожкой
     if ($('expAudio').checked || state.soundOn) {
       ensureAudio();
@@ -1416,13 +1622,24 @@
         } catch (e) { /* без звука */ }
       }
     }
-    const rec = new MediaRecorder(stream, {
-      mimeType: mime,
-      videoBitsPerSecond: +$('expBitrate').value,
-      audioBitsPerSecond: 192000,
-    });
+    let rec;
+    try {
+      rec = new MediaRecorder(stream, {
+        mimeType: mime,
+        videoBitsPerSecond: Math.round(+$('expBitrate').value * (scale < 1 ? 0.55 : 1)),
+        audioBitsPerSecond: 192000,
+      });
+    } catch (e) {
+      state.exporting = false;
+      ctx = prevCtx; rtExportScale = 1; applyPreviewSize(); updateExportButtons();
+      setQueueError(q, 'MediaRecorder не стартовал: ' + errText(e), 'mimeType: ' + mime);
+      showExportError(q);
+      return false;
+    }
     const chunks = [];
+    let recError = null;
     rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+    rec.onerror = e => { recError = (e && e.error) || new Error('ошибка MediaRecorder'); };
     const done = new Promise(res => { rec.onstop = res; });
 
     state.exporting = true; exportCancel = false;
@@ -1434,52 +1651,79 @@
     video.currentTime = state.trimStart;
     await new Promise(res => { video.onseeked = res; setTimeout(res, 700); });
     // play() может отклониться без жеста пользователя (в авто-режиме жест
-    // клика успевает протухнуть за время замера быстрого движка). Раньше
-    // экспорт в этом месте молча висел на 0% навсегда.
-    await video.play().catch(() => {});
+    // клика успевает протухнуть за время замера быстрого движка).
+    let playErr = null;
+    await video.play().catch(e => { playErr = e; });
     if (video.paused) {
       video.muted = true;
-      await video.play().catch(() => {});
+      await video.play().catch(e => { playErr = e; });
       if (!video.paused) toast('⚠ Браузер не дал играть со звуком, экспортирую без звука исходника', 7000);
     }
     if (video.paused) {
       state.exporting = false;
-      applyPreviewSize();
+      ctx = prevCtx; rtExportScale = 1; applyPreviewSize();
       $('exportBar').hidden = true;
       updateExportButtons();
-      q.status = 'ошибка экспорта'; renderQueue();
-      toast('⚠ Видео не запустилось для экспорта. Нажми «Играть», потом экспорт ещё раз.');
+      setQueueError(q, 'видео не запустилось для экспорта' + (playErr ? ': ' + errText(playErr) : ''),
+        'Нажми «Играть», потом экспорт ещё раз.');
+      showExportError(q);
       return false;
     }
     state.playing = true;
-    rec.start(250);
+    // пейсинг: loop рисует строго по расписанию и отдаёт кадры в захват
+    Object.assign(rtExport, {
+      active: true, fps, nextAt: 0, lastDrawTs: 0,
+      drawn: 0, dropped: 0, emaFps: 0, track, canvas: expCanvas, lastCopy: 0,
+    });
+    drawFrame(true); // первый кадр сразу правильный, не пустой/предпросмотрный
+    try { rec.start(250); } catch (e) { recError = e; }
+    if (track && track.requestFrame) { try { track.requestFrame(); } catch (e) {} }
 
     const total = trimEndEff() - state.trimStart;
     await new Promise(res => {
       const iv = setInterval(() => {
         const p = progress();
         $('exportFill').style.width = Math.round(p * 100) + '%';
+        const rf = rtExport.emaFps ? Math.round(rtExport.emaFps) : fps;
         $('exportText').textContent =
-          `Экспорт «${q.name}»: ${Math.round(p * 100)}% · осталось ~${Math.max(0, Math.ceil(total * (1 - p)))} сек · скорость 1.0×`;
-        if (exportCancel || video.currentTime >= trimEndEff() - 0.04 || video.ended) {
+          `Экспорт «${q.name}» ${expW}×${expH}: ${Math.round(p * 100)}% · осталось ~${Math.max(0, Math.ceil(total * (1 - p)))} сек` +
+          ` · рендер ${rf} fps` + (rtExport.dropped ? ` · выпало кадров: ${rtExport.dropped}` : '');
+        if (exportCancel || recError || video.currentTime >= trimEndEff() - 0.04 || video.ended) {
           clearInterval(iv); res();
         }
-      }, 120);
+      }, 200);
     });
+    rtExport.active = false; rtExport.track = null; rtExport.canvas = null;
     pauseVideo();
-    rec.stop();
+    try { if (rec.state !== 'inactive') rec.stop(); } catch (e) {}
     await done;
     state.exporting = false;
-    applyPreviewSize();
+    ctx = prevCtx; rtExportScale = 1; applyPreviewSize();
     $('exportBar').hidden = true;
     updateExportButtons();
     if (exportCancel) { q.status = 'отменено'; renderQueue(); toast('Экспорт отменён'); return false; }
-
-    const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+    if (recError) {
+      setQueueError(q, 'ошибка записи: ' + errText(recError), 'mimeType: ' + mime);
+      showExportError(q);
+      return false;
+    }
     const blob = new Blob(chunks, { type: mime.split(';')[0] });
+    if (!blob.size) {
+      setQueueError(q, 'запись дала пустой файл', 'mimeType: ' + mime + ', кадров нарисовано: ' + rtExport.drawn);
+      showExportError(q);
+      return false;
+    }
+    const ext = mime.includes('mp4') ? 'mp4' : 'webm';
     const entry = await saveExportBlob(blob, q.name, ext, total);
-    q.status = entry.status === 'error' ? '⚠ не сохранено' : 'готово ✓ ' + ext.toUpperCase();
+    const expectFrames = Math.round(total * fps);
+    const dropPct = expectFrames ? Math.round(rtExport.dropped / expectFrames * 100) : 0;
+    q.status = entry.status === 'error' ? '⚠ не сохранено'
+      : `готово ✓ ${ext.toUpperCase()} ${expH}p` + (dropPct >= 5 ? ` · ⚠ выпало ${dropPct}% кадров` : '');
     renderQueue();
+    if (entry.status !== 'error' && dropPct >= 5) {
+      toast(`⚠ Рендер не держал ${fps} fps: выпало ${rtExport.dropped} кадров (${dropPct}%), файл может дёргаться. ` +
+        'Попробуй быстрый движок, там кадров не теряется, или закрой тяжёлые вкладки.', 10000);
+    }
     return entry;
   }
   async function exportAll() {
@@ -1551,8 +1795,8 @@
         : engine === 'auto'
           ? '🤖 Авто: сначала замеряю скорость быстрого движка на первых кадрах. Если он медленнее реального времени (нет аппаратного энкодера), сам переключаюсь на обычный, чтобы не ждать в 2–3 раза дольше ролика.'
           : '⚡ Покадровый рендер через WebCodecs, на выходе MP4 (H.264 + AAC). Быстрее реального времени только с аппаратным энкодером; без него может быть медленнее обычного движка, скорость покажу в первые секунды.';
-    $('expFormat').disabled = engine !== 'realtime';
-    $('formatHint').style.opacity = engine !== 'realtime' ? '0.45' : '';
+    $('expFormat').disabled = engine === 'fast';
+    $('formatHint').style.opacity = engine === 'fast' ? '0.45' : '';
   }
 
   // Есть ли аппаратный H.264-энкодер на 1080×1920. prefer-hardware без
@@ -1576,6 +1820,7 @@
   // в пакетном экспорте не замеряем заново на каждом файле
   let fastTooSlow = false;
   let lastFastProbe = null; // {speedX, etaSec} для честного сообщения
+  let lastFastError = '';   // причина падения быстрого движка для авто-фолбэка
 
   function seekTo(el, t) {
     return new Promise(res => {
@@ -1887,15 +2132,15 @@
       return value;
     };
     let MB;
-    try { MB = await loadMediabunny(); } catch (e) { return bail(null); }
-    if (!MB) return bail(null);
+    try { MB = await loadMediabunny(); } catch (e) { lastFastError = 'не загрузилась библиотека mediabunny: ' + errText(e); return bail(null); }
+    if (!MB) { lastFastError = 'библиотека mediabunny недоступна'; return bail(null); }
     const fps = +$('expFps').value || 30;
     const bitrate = +$('expBitrate').value;
     const hardwareAcceleration = await pickHardwareAcceleration(MB, bitrate);
     const canAvc = await MB.canEncodeVideo('avc', {
       width: W, height: H, bitrate, hardwareAcceleration, latencyMode: 'realtime',
     });
-    if (!canAvc) return bail(null);
+    if (!canAvc) { lastFastError = 'браузер не умеет кодировать H.264 1080×1920 через WebCodecs'; return bail(null); }
     const wantAudio = $('expAudio').checked || (state.soundOn && state.effectOn);
     let canAac = false;
     if (wantAudio) canAac = await ensureAacEncoder(MB);
@@ -1910,7 +2155,7 @@
     const trimStart = state.trimStart;
     const trimEnd = trimEndEff();
     const totalDur = trimEnd - trimStart;
-    if (!(totalDur > 0.05)) { toast('Слишком короткий отрезок для экспорта'); return bail(false); }
+    if (!(totalDur > 0.05)) { lastFastError = 'слишком короткий отрезок для экспорта'; return bail('error'); }
     const totalFrames = Math.max(1, Math.round(totalDur * fps));
     const timestamps = [];
     for (let i = 0; i < totalFrames; i++) timestamps.push(trimStart + i / fps);
@@ -2090,9 +2335,12 @@
     } catch (e) {
       console.error('Быстрый экспорт:', e);
       if (output) await output.cancel().catch(() => {});
-      q.status = 'ошибка экспорта'; renderQueue();
-      toast('⚠ Быстрый экспорт не удался: ' + (e && e.message ? e.message : e) + '. Попробуй обычный движок.');
-      return false;
+      lastFastError = errText(e);
+      if (!auto) {
+        setQueueError(q, 'быстрый движок: ' + lastFastError, e && e.stack ? String(e.stack).slice(0, 600) : '');
+        showExportError(q, '⚠ Быстрый экспорт не удался');
+      }
+      return 'error';
     } finally {
       fxSoundSink = null;
       ctx = prevCtx;
@@ -2120,14 +2368,18 @@
       return exportOneRealtime(index);
     }
     if (engine === 'fast' || engine === 'auto') {
+      clearQueueError(state.queue[index]);
       const ok = await exportOneFast(index, { auto: engine === 'auto' });
-      if (ok === 'slow') {
+      if (ok === 'error') {
+        if (engine !== 'auto') return false;
+        toast(`🤖 Быстрый движок упал: ${lastFastError}. Переключаюсь на обычный движок.`, 9000);
+      } else if (ok === 'slow') {
         const p = lastFastProbe || {};
         toast(`🤖 Быстрый движок замерен: ${(p.speedX || 0).toFixed(1)}×, медленнее реального времени` +
           (p.hardwareAcceleration !== 'prefer-hardware' ? ' (аппаратного энкодера нет)' : '') +
           `. Переключаюсь на обычный движок, он идёт ровно в реальном времени.`, 8000);
       } else if (ok !== null) return ok;
-      else toast('⚡ WebCodecs недоступен в этом браузере, экспортирую обычным движком в реальном времени');
+      else toast(`🤖 Быстрый движок недоступен (${lastFastError || 'нет WebCodecs'}), экспортирую обычным движком в реальном времени`, 8000);
     }
     return exportOneRealtime(index);
   }
@@ -2292,6 +2544,7 @@
     $('expEngine').onchange = () => { fastTooSlow = false; updateEngineHint(); autosave(); };
     $('expFormat').onchange = () => { updateFormatHint(); autosave(); };
     $('expFps').onchange = () => { fastTooSlow = false; autosave(); };
+    if ($('expRes')) $('expRes').onchange = () => autosave();
     $('expBitrate').onchange = autosave;
     $('expFxQuality').onchange = e => { state.expFxQuality = e.target.value; fastTooSlow = false; autosave(); };
     $('btnExport').onclick = () => exportOne(state.current);

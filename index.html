@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Shorts Залипалки — редактор</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
-<link rel="stylesheet" href="style.css?v=12">
+<link rel="stylesheet" href="style.css?v=13">
 </head>
 <body>
 <header class="topbar">
@@ -205,6 +205,14 @@
           </select>
         </label>
         <p class="hint" id="formatHint"></p>
+        <label class="fld"><span>Разрешение обычного движка</span>
+          <select id="expRes">
+            <option value="auto" selected>🤖 Авто (1080×1920, если комп тянет, иначе 720×1280)</option>
+            <option value="1080">1080×1920 (полное)</option>
+            <option value="720">720×1280 (лёгкий режим, плавнее)</option>
+          </select>
+        </label>
+        <p class="hint" id="resHint">Если готовый файл дёргается и кадры выпадают, комп не держит рендер в полном разрешении. Авто сам уйдёт в 720×1280, файл будет плавным. Быстрый движок всегда пишет 1080×1920 покадрово, там кадров не теряется.</p>
         <label class="fld"><span>Кадров в секунду</span>
           <select id="expFps"><option value="30" selected>30 fps (рекомендуется)</option><option value="60">60 fps (вдвое дольше экспорт)</option></select>
         </label>
@@ -225,7 +233,7 @@
         <label class="check"><input type="checkbox" id="expAudio" checked> Со звуком исходного видео</label>
         <button class="btn primary wide" id="btnExport2" disabled>⬇ Экспортировать текущий ролик</button>
         <button class="btn wide" id="btnExportAll" disabled>📦 Экспортировать всю очередь</button>
-        <p class="hint">Быстрый движок рендерит покадрово и обычно в разы быстрее реального времени. Обычный пишет в реальном времени: ролик на 40 секунд пишется 40 секунд, вкладку не сворачивать.</p>
+        <p class="hint">Быстрый движок рендерит покадрово, кадров не теряет. Обычный пишет в реальном времени: ролик на 40 секунд пишется 40 секунд, вкладку не сворачивать. Во время обычного экспорта покажу реальный fps рендера: если он ниже выбранного, файл будет дёргаться, включи лёгкий режим 720×1280.</p>
       </section>
       <section class="card">
         <h2>✅ Последние экспорты</h2>
@@ -248,7 +256,7 @@
 <div id="saveResult" class="save-result" hidden></div>
 <div id="toast" class="toast" hidden></div>
 
-<script src="effects.js?v=12"></script>
-<script src="app.js?v=12"></script>
+<script src="effects.js?v=13"></script>
+<script src="app.js?v=13"></script>
 </body>
 </html>
