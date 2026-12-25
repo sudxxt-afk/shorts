@@ -20,6 +20,13 @@
     const c = hexRgb(hex);
     return `rgba(${c[0]},${c[1]},${c[2]},${a})`;
   }
+  function hexHue(hex) {
+    const [r, g, b] = hexRgb(hex).map(v => v / 255);
+    const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+    if (!d) return 0;
+    let h = max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+    return (h * 60 + 360) % 360;
+  }
   function hsl(h, s, l, a) {
     return `hsla(${((h % 360) + 360) % 360},${s}%,${l}%,${a === undefined ? 1 : a})`;
   }
@@ -47,7 +54,7 @@
   /* ---------- состояние эффектов ---------- */
   const states = {};
   function getState(id, w, h, s, t, init) {
-    const key = [Math.round(w), Math.round(h), Math.round(s.count), Math.round(s.size * 20)].join('|');
+    const key = [Math.round(w), Math.round(h), Math.round(s.count), Math.round(s.multiplier || 0), Math.round(s.size * 20)].join('|');
     let st = states[id];
     if (!st || st.key !== key || t < st.lastT - 0.001) {
       st = init(w, h, s);
@@ -1066,7 +1073,278 @@
     bigCounter(ctx, cx, y + h - 56, String(st.laps), '#ffffff', 56);
   }
 
-  /* ================= 12. Плинко ================= */
+  /* ================= 12. Спираль ×N: умножение в конце трека ================= */
+  function spiralMultiply(ctx, x, y, w, h, t, s) {
+    // чёрный фон как в исходном TikTok-формате
+    const bg = ctx.createRadialGradient(x + w / 2, y + h / 2, 30, x + w / 2, y + h / 2, Math.max(w, h) * 0.72);
+    bg.addColorStop(0, '#070707');
+    bg.addColorStop(0.62, '#020202');
+    bg.addColorStop(1, '#000000');
+    ctx.fillStyle = bg;
+    ctx.fillRect(x, y, w, h);
+
+    const mult = clamp(Math.round(s.multiplier ?? s.count) || 3, 2, 10);
+    const cx = x + w / 2, cy = y + h * 0.52;
+    // эллиптическая спираль почти на всю ширину зоны 1080×768
+    const maxRx = w * 0.465, maxRy = h * 0.442;
+    const innerRx = Math.max(72, maxRx * 0.19), innerRy = Math.max(52, maxRy * 0.2);
+    const turns = 2;
+    const startAng = -Math.PI / 2;
+    const lapDur = 8.2;
+    const baseHues = [hexHue(s.color1 || '#ff2020'), hexHue(s.color2 || '#22d3ee')];
+
+    const pos = (p, lane) => {
+      const pp = clamp(p, 0, 1);
+      const ang = startAng + pp * turns * TAU;
+      const rx = lerp(innerRx, maxRx, pp), ry = lerp(innerRy, maxRy, pp);
+      const px = cx + Math.cos(ang) * rx, py = cy + Math.sin(ang) * ry;
+      const toCx = cx - px, toCy = cy - py;
+      const dist = Math.hypot(toCx, toCy) || 1;
+      const inward = -(lane || 0); // отрицательный lane = шарик внутри трека
+      return [px + toCx / dist * inward, py + toCy / dist * inward, ang, dist];
+    };
+    const makeSpiralBall = (st, p, generation, hueOffset, base) => {
+      const r = clamp(18 * s.size, 10, 30);
+      const b = makeBall(cx, cy, 0, 0, r, baseHues[base] + hueOffset);
+      b.p = p;
+      b.speedFactor = 0.88 + st.rand() * 0.24;
+      b.vp = (1 / lapDur) * b.speedFactor;
+      b.laneJitter = (st.rand() - 0.5) * 22;
+      b.generation = generation;
+      b.hueOffset = hueOffset;
+      b.base = base;
+      b.roll = st.rand() * TAU;
+      b.pushCool = 0;
+      b.alpha = p < 0 ? 0 : 1;
+      const [px, py] = pos(p, -r * 0.68 + b.laneJitter);
+      b.x = px; b.y = py;
+      return b;
+    };
+
+    const [st, dt] = getState('spiralMultiply', w, h, s, t, () => {
+      const rand = mulberry(20261225);
+      const state = { rand, balls: [], multiplies: 0, plankAng: startAng + 0.42 };
+      state.balls.push(makeSpiralBall(state, 0.025, 0, 0, 0));
+      return state;
+    });
+
+    if (dt > 0) {
+      const plankSpeed = turns * TAU / lapDur;
+      st.plankAng = (st.plankAng + plankSpeed * dt) % TAU;
+      const additions = [];
+      const densityScale = st.balls.length > 70 ? 0.72 : st.balls.length > 42 ? 0.84 : st.balls.length > 24 ? 0.92 : 1;
+      const targetR = clamp(18 * s.size * densityScale, 9, 30);
+
+      for (let i = st.balls.length - 1; i >= 0; i--) {
+        const b = st.balls[i];
+        b.age += dt;
+        b.cool = Math.max(0, b.cool - dt);
+        b.pushCool = Math.max(0, b.pushCool - dt);
+        b.squash = Math.max(0, b.squash - dt * 7);
+        b.flash = Math.max(0, b.flash - dt * 5);
+        b.r += (targetR - b.r) * Math.min(1, dt * 3.2);
+        b.hue = baseHues[b.base] + b.hueOffset;
+
+        if (b.fading > 0) {
+          b.fading += dt;
+          b.alpha = clamp(1 - b.fading / 0.65, 0, 1);
+        } else if (b.p < 0) {
+          b.alpha = clamp(1 + b.p / 0.028, 0, 1);
+        } else {
+          b.alpha = clamp(b.alpha + dt * 2.4, 0, 1);
+        }
+
+        const pp = clamp(b.p, 0, 1);
+        const [px0, py0] = pos(pp, -b.r * 0.68 + b.laneJitter);
+        const [px1, py1] = pos(Math.min(1, pp + 0.002), -b.r * 0.68 + b.laneJitter);
+        const ds = Math.max(0.001, Math.hypot(px1 - px0, py1 - py0));
+        const dsDp = ds / 0.002;
+        // касательная составляющая гравитации: вниз по спирали быстрее, вверх медленнее
+        const gravityAcc = -96 * ((py1 - py0) / ds) / dsDp;
+        const targetVp = (1 / lapDur) * b.speedFactor * (0.92 + pp * 0.16);
+        b.vp += ((targetVp - b.vp) * 1.12 + gravityAcc) * dt;
+
+        // вращающаяся планка догоняет шарик и мягко подталкивает его по треку
+        const ballAng = startAng + pp * turns * TAU;
+        const plankDiff = angDiff(ballAng, st.plankAng);
+        if (!b.fading && b.p >= 0 && plankDiff > -0.035 && plankDiff < 0.11 && b.pushCool <= 0) {
+          b.vp += 0.016;
+          b.squash = 0.72;
+          b.squashAng = ballAng + Math.PI / 2;
+          b.flash = Math.max(b.flash, 0.62);
+          b.pushCool = 0.72;
+          burst(st, px0, py0, b.hue, 3, 145);
+        }
+
+        b.vp = clamp(b.vp, 0.034, 0.24);
+        b.p += b.vp * dt;
+        b.roll += b.vp * dsDp * dt / Math.max(8, b.r);
+
+        if (b.p >= 1) {
+          const [ex, ey] = pos(1, -b.r * 0.68 + b.laneJitter);
+          st.balls.splice(i, 1);
+          if (!b.fading) {
+            st.multiplies++;
+            burst(st, ex, ey, b.hue, 24 + mult * 4, 430);
+            emit('double', clamp(0.28 + mult / 18, 0, 1));
+            const spacing = 0.016;
+            for (let k = 0; k < mult; k++) {
+              additions.push(makeSpiralBall(
+                st,
+                -k * spacing,
+                b.generation + 1,
+                b.hueOffset + k * 137.5,
+                (b.base + k) % 2
+              ));
+            }
+          }
+          continue;
+        }
+
+        const [px, py] = pos(b.p, -b.r * 0.68 + b.laneJitter);
+        b.x = px; b.y = py;
+        if (b.p >= 0) {
+          b.trail.push({ x: px, y: py });
+          if (b.trail.length > 18) b.trail.shift();
+        } else {
+          b.trail.length = 0;
+        }
+      }
+
+      if (additions.length) st.balls.push(...additions);
+      recycleBalls(st, 96);
+      if (!st.balls.some(b => !b.fading)) {
+        st.balls.push(makeSpiralBall(st, 0, 0, st.multiplies * 47, st.multiplies % 2));
+      }
+    } else {
+      st.balls.forEach(b => { b.hue = baseHues[b.base] + b.hueOffset; });
+    }
+
+    // белый спиральный трек
+    const drawTrack = (width, style, blur) => {
+      ctx.save();
+      ctx.beginPath();
+      const steps = 420;
+      for (let i = 0; i <= steps; i++) {
+        const [px, py] = pos(i / steps, 0);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.strokeStyle = style;
+      ctx.lineWidth = width;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      if (blur) { ctx.shadowColor = 'rgba(255,255,255,0.85)'; ctx.shadowBlur = blur; }
+      ctx.stroke();
+      ctx.restore();
+    };
+    drawTrack(13, 'rgba(255,255,255,0.13)', 18);
+    drawTrack(6.5, '#f8fafc', 7);
+
+    // старт в центре и ворота в конце спирали; точки вокруг ворот = множитель
+    const [sx, sy] = pos(0, 0);
+    ctx.save();
+    ctx.beginPath(); ctx.arc(sx, sy, 13 + Math.sin(t * 4) * 1.5, 0, TAU);
+    ctx.strokeStyle = 'rgba(255,255,255,0.78)';
+    ctx.lineWidth = 4;
+    ctx.shadowColor = '#ffffff'; ctx.shadowBlur = 14;
+    ctx.stroke();
+    ctx.restore();
+
+    const [ex, ey] = pos(1, 0);
+    const gateHue = baseHues[1];
+    ctx.save();
+    ctx.beginPath(); ctx.arc(ex, ey, 27 + Math.sin(t * 5) * 2, 0, TAU);
+    ctx.fillStyle = 'rgba(0,0,0,0.78)'; ctx.fill();
+    ctx.strokeStyle = hsl(gateHue, 100, 68);
+    ctx.lineWidth = 6;
+    ctx.shadowColor = hsl(gateHue, 100, 62); ctx.shadowBlur = 26;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    for (let i = 0; i < mult; i++) {
+      const a = -Math.PI / 2 + i / mult * TAU + t * 0.45;
+      ctx.beginPath();
+      ctx.arc(ex + Math.cos(a) * 39, ey + Math.sin(a) * 39, 5.2, 0, TAU);
+      ctx.fillStyle = hsl(baseHues[i % 2] + i * 137.5, 100, 66);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // серая металлическая планка-стрелка из центра, без надписи
+    const plankEndX = cx + Math.cos(st.plankAng) * (maxRx + 10);
+    const plankEndY = cy + Math.sin(st.plankAng) * (maxRy + 10);
+    const plankLen = Math.hypot(plankEndX - cx, plankEndY - cy);
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(Math.atan2(plankEndY - cy, plankEndX - cx));
+    const plankW = clamp(27 * s.size, 19, 36);
+    const metal = ctx.createLinearGradient(0, -plankW / 2, 0, plankW / 2);
+    metal.addColorStop(0, '#f3f4f6');
+    metal.addColorStop(0.24, '#9ca3af');
+    metal.addColorStop(0.52, '#d1d5db');
+    metal.addColorStop(0.78, '#6b7280');
+    metal.addColorStop(1, '#374151');
+    ctx.shadowColor = 'rgba(0,0,0,0.72)';
+    ctx.shadowBlur = 18;
+    ctx.shadowOffsetY = 7;
+    ctx.fillStyle = metal;
+    ctx.beginPath();
+    ctx.moveTo(18, -plankW / 2);
+    ctx.lineTo(plankLen - 24, -plankW / 2);
+    ctx.lineTo(plankLen + 12, 0);
+    ctx.lineTo(plankLen - 24, plankW / 2);
+    ctx.lineTo(18, plankW / 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+    ctx.strokeStyle = 'rgba(255,255,255,0.58)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(31,41,55,0.82)';
+    for (let d = 92; d < plankLen - 34; d += 76) {
+      ctx.beginPath(); ctx.arc(d, 0, 4.6, 0, TAU); ctx.fill();
+      ctx.beginPath(); ctx.arc(d - 1.4, -1.4, 1.5, 0, TAU);
+      ctx.fillStyle = 'rgba(255,255,255,0.72)'; ctx.fill();
+      ctx.fillStyle = 'rgba(31,41,55,0.82)';
+    }
+    ctx.restore();
+
+    // шарики поверх планки; внешний конец рисуется последним
+    const ordered = [...st.balls].sort((a, b) => a.p - b.p);
+    ordered.forEach(b => {
+      drawBall(ctx, b, st.balls.length <= 38);
+      if (b.alpha > 0.05 && b.p >= 0) {
+        ctx.save();
+        ctx.globalAlpha = b.alpha * 0.82;
+        ctx.translate(b.x, b.y);
+        ctx.rotate(b.roll);
+        ctx.beginPath();
+        ctx.arc(b.r * 0.54, 0, Math.max(2.4, b.r * 0.16), 0, TAU);
+        ctx.fillStyle = 'rgba(255,255,255,0.88)';
+        ctx.fill();
+        ctx.restore();
+      }
+    });
+    drawParts(ctx, st, dt);
+
+    // центральная втулка со счётчиком: только цифра
+    const alive = st.balls.filter(b => !b.fading).length;
+    ctx.save();
+    const hub = ctx.createRadialGradient(cx - 14, cy - 16, 5, cx, cy, 48);
+    hub.addColorStop(0, '#4b5563');
+    hub.addColorStop(0.58, '#111827');
+    hub.addColorStop(1, '#030712');
+    ctx.beginPath(); ctx.arc(cx, cy, 46, 0, TAU);
+    ctx.fillStyle = hub; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.72)';
+    ctx.lineWidth = 3;
+    ctx.shadowColor = 'rgba(255,255,255,0.55)'; ctx.shadowBlur = 16;
+    ctx.stroke();
+    ctx.restore();
+    bigCounter(ctx, cx, cy + 1, String(alive), '#ffffff', alive >= 100 ? 34 : 44);
+  }
+
+  /* ================= 13. Плинко ================= */
   function plinko(ctx, x, y, w, h, t, s) {
     zoneBg(ctx, x, y, w, h, s);
     const [st, dt] = getState('plinko', w, h, s, t, () => ({
@@ -1730,6 +2008,7 @@
       { id: 'web',         name: 'Паутина',        icon: '🕸️', draw: web },
       { id: 'paint',       name: 'Закрашивание',   icon: '🎨', draw: paint },
       { id: 'spiral-run',  name: 'Спираль к центру', icon: '🌀', draw: spiralRun },
+      { id: 'spiral-multiply', name: 'Спираль ×N', icon: '🔴', draw: spiralMultiply },
       { id: 'plinko',      name: 'Плинко',         icon: '🔺', draw: plinko },
       { id: 'lissajous',   name: 'Лиссажу',        icon: '〰️', draw: lissajous },
       { id: 'pendulums',   name: 'Маятники',       icon: '🕰️', draw: pendulums },

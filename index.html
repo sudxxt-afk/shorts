@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Shorts Залипалки — редактор</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
-<link rel="stylesheet" href="style.css?v=7">
+<link rel="stylesheet" href="style.css?v=8">
 </head>
 <body>
 <header class="topbar">
@@ -123,7 +123,7 @@
         <h2>Настройки эффекта</h2>
         <label class="fld"><span>Высота зоны <b id="zoneVal">40%</b></span></label>
         <input type="range" id="zoneH" min="20" max="60" value="40">
-        <label class="fld"><span>Количество колец / шариков <b id="countVal">40</b></span></label>
+        <label class="fld"><span><span id="countLabel">Количество колец / шариков</span> <b id="countVal">40</b></span></label>
         <input type="range" id="fxCount" min="5" max="200" value="40">
         <label class="fld"><span>Скорость <b id="speedVal">1.0×</b></span></label>
         <input type="range" id="fxSpeed" min="10" max="300" value="100">
@@ -219,7 +219,7 @@
 <video id="srcVideo" playsinline crossorigin="anonymous" hidden></video>
 <div id="toast" class="toast" hidden></div>
 
-<script src="effects.js?v=7"></script>
-<script src="app.js?v=7"></script>
+<script src="effects.js?v=8"></script>
+<script src="app.js?v=8"></script>
 </body>
 </html>

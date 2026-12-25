@@ -13,7 +13,7 @@
     playing: false,
     effectOn: true,
     effect: 'ring-escape',
-    zoneH: 40, count: 40, speed: 1, size: 1, zoneAlpha: 100,
+    zoneH: 40, count: 40, spiralMult: 3, speed: 1, size: 1, zoneAlpha: 100,
     color1: '#ff3b7a', color2: '#22d3ee', fxBg: '#0b1020',
     bgMode: 'blur', bgColor: '#111827',
     vidScale: 100, vidX: 0, vidY: 0, fitMode: 'fit',
@@ -48,6 +48,7 @@
     { name: '🎨 Закрашивание', sub: 'радужный след', apply: { effect: 'paint', effectOn: true, zoneH: 40, count: 40, speed: 1, size: 1, palette: 4 } },
     { name: '🏁 Гонка', sub: 'два шарика, кто быстрее', apply: { effect: 'race', effectOn: true, zoneH: 40, count: 40, speed: 1, size: 1, palette: 0 } },
     { name: '🎹 Пианино', sub: 'шарик играет мелодию', apply: { effect: 'piano', effectOn: true, zoneH: 40, count: 40, speed: 1, size: 1, palette: 5 } },
+    { name: '🔴 Спираль ×3', sub: 'в конце умножается', apply: { effect: 'spiral-multiply', effectOn: true, zoneH: 40, spiralMult: 3, speed: 1, size: 1, palette: 1 } },
     { name: '🚫 Без залипалки', sub: 'видео на весь экран', apply: { effectOn: false } },
   ];
 
@@ -68,7 +69,7 @@
   }
 
   /* ---------- настройки: сохранение ---------- */
-  const SETTING_KEYS = ['effectOn','effect','zoneH','count','speed','size','zoneAlpha','color1','color2','fxBg',
+  const SETTING_KEYS = ['effectOn','effect','zoneH','count','spiralMult','speed','size','zoneAlpha','color1','color2','fxBg',
     'bgMode','bgColor','vidScale','vidX','vidY','fitMode','title','titleSize','titleColor','titleBg','titleBgOn','watermark',
     'soundOn','soundVol','soundSet','mutateOn','mutateEvery'];
   function collectSettings() {
@@ -81,6 +82,7 @@
   function applySettings(o) {
     if (!o) return;
     SETTING_KEYS.forEach(k => { if (o[k] !== undefined) state[k] = o[k]; });
+    state.spiralMult = Math.max(2, Math.min(10, Math.round(state.spiralMult) || 3));
     // старые пресеты могли ссылаться на удалённые эффекты
     if (!window.FX.list.some(f => f.id === state.effect)) state.effect = 'ring-escape';
     if (o.expFps) $('expFps').value = o.expFps;
@@ -109,7 +111,7 @@
       b.onclick = () => {
         state.effect = fx.id; state.effectOn = true;
         $('effectOn').checked = true;
-        buildEffectsGrid(); autosave();
+        buildEffectsGrid(); syncCountControl(); autosave();
       };
       grid.appendChild(b);
     });
@@ -143,6 +145,7 @@
         state.effectOn = a.effectOn !== false;
         if (a.zoneH) state.zoneH = a.zoneH;
         if (a.count) state.count = a.count;
+        if (a.spiralMult) state.spiralMult = a.spiralMult;
         if (a.speed) state.speed = a.speed;
         if (a.size) state.size = a.size;
         if (a.palette !== undefined) {
@@ -156,10 +159,26 @@
     });
   }
 
+  function syncCountControl() {
+    const slider = $('fxCount');
+    if (state.effect === 'spiral-multiply') {
+      state.spiralMult = Math.max(2, Math.min(10, Math.round(state.spiralMult) || 3));
+      $('countLabel').textContent = 'Множитель';
+      slider.min = 2; slider.max = 10; slider.step = 1;
+      slider.value = state.spiralMult;
+      $('countVal').textContent = '×' + state.spiralMult;
+    } else {
+      $('countLabel').textContent = 'Количество колец / шариков';
+      slider.min = 5; slider.max = 200; slider.step = 1;
+      slider.value = state.count;
+      $('countVal').textContent = state.count;
+    }
+  }
+
   function syncUIFromState() {
     $('effectOn').checked = state.effectOn;
     $('zoneH').value = state.zoneH; $('zoneVal').textContent = state.zoneH + '%';
-    $('fxCount').value = state.count; $('countVal').textContent = state.count;
+    syncCountControl();
     $('fxSpeed').value = state.speed * 100; $('speedVal').textContent = state.speed.toFixed(1) + '×';
     $('fxSize').value = state.size * 100; $('sizeVal').textContent = state.size.toFixed(1) + '×';
     $('zoneAlpha').value = state.zoneAlpha; $('zoneAlphaVal').textContent = state.zoneAlpha + '%';
@@ -613,7 +632,9 @@
       ctx.save();
       ctx.globalAlpha = state.zoneAlpha / 100;
       window.FX.draw(state.effect, ctx, 0, vidH, W, zonePx, fxTime, {
-        count: state.count, speed: state.speed * mutateSpeedFactor, size: state.size,
+        count: state.effect === 'spiral-multiply' ? state.spiralMult : state.count,
+        multiplier: state.spiralMult,
+        speed: state.speed * mutateSpeedFactor, size: state.size,
         color1: state.color1, color2: state.color2, bg: state.fxBg,
       }, src ? src.progress : progress());
       ctx.restore();
@@ -1464,7 +1485,11 @@
 
     $('effectOn').onchange = e => { state.effectOn = e.target.checked; buildEffectsGrid(); autosave(); };
     $('zoneH').oninput = e => { state.zoneH = +e.target.value; $('zoneVal').textContent = state.zoneH + '%'; autosave(); };
-    $('fxCount').oninput = e => { state.count = +e.target.value; $('countVal').textContent = state.count; autosave(); };
+    $('fxCount').oninput = e => {
+      if (state.effect === 'spiral-multiply') state.spiralMult = Math.max(2, Math.min(10, Math.round(+e.target.value) || 3));
+      else state.count = +e.target.value;
+      syncCountControl(); autosave();
+    };
     $('fxSpeed').oninput = e => { state.speed = +e.target.value / 100; $('speedVal').textContent = state.speed.toFixed(1) + '×'; autosave(); };
     $('fxSize').oninput = e => { state.size = +e.target.value / 100; $('sizeVal').textContent = state.size.toFixed(1) + '×'; autosave(); };
     $('zoneAlpha').oninput = e => { state.zoneAlpha = +e.target.value; $('zoneAlphaVal').textContent = state.zoneAlpha + '%'; autosave(); };
@@ -1493,6 +1518,7 @@
       const p = PALETTES[Math.floor(Math.random() * PALETTES.length)];
       state.color1 = p[0]; state.color2 = p[1]; state.fxBg = p[2];
       state.count = 25 + Math.round(Math.random() * 70);
+      state.spiralMult = 2 + Math.floor(Math.random() * 5);
       state.speed = 0.7 + Math.random() * 0.9;
       syncUIFromState(); autosave();
       toast('🎲 ' + list.find(f => f.id === state.effect).name);
