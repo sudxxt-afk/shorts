@@ -27,8 +27,21 @@
     let h = max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
     return (h * 60 + 360) % 360;
   }
+  const hslCache = new Map();
   function hsl(h, s, l, a) {
-    return `hsla(${((h % 360) + 360) % 360},${s}%,${l}%,${a === undefined ? 1 : a})`;
+    // квантуем и кэшируем: эффекты просят тысячи цветов на кадр, а каждая
+    // новая строка — мусор для GC и микропаузы на слабом железе
+    const hh = Math.round(((h % 360) + 360) % 360);
+    const ss = Math.round(s), ll = Math.round(l);
+    const aa = a === undefined ? 20 : Math.round(Math.max(0, Math.min(1, a)) * 20);
+    const key = ((hh * 128 + ss) * 128 + ll) * 32 + aa;
+    let v = hslCache.get(key);
+    if (v === undefined) {
+      if (hslCache.size > 6000) hslCache.clear();
+      v = `hsla(${hh},${ss}%,${ll}%,${aa / 20})`;
+      hslCache.set(key, v);
+    }
+    return v;
   }
   function angDiff(a, b) {
     let d = (a - b) % TAU;
@@ -50,15 +63,21 @@
      Предпросмотр рисуется в уменьшенном разрешении и с урезанным glow/
      частицами/трейлами, экспорт — в полном качестве. Приложение выставляет
      режим через FX.setPerf(); значения по умолчанию = экспортные. */
-  const PERF = { glowScale: 1, particleCap: 700, particleScale: 1, trailMax: 20, ballScale: 1 };
+  const PERF = { glowScale: 1, particleCap: 700, particleScale: 1, trailMax: 20, ballScale: 1, detail: 1 };
   function setPerf(p) {
-    if (!p) { Object.assign(PERF, { glowScale: 1, particleCap: 700, particleScale: 1, trailMax: 20, ballScale: 1 }); return; }
+    if (!p) { Object.assign(PERF, { glowScale: 1, particleCap: 700, particleScale: 1, trailMax: 20, ballScale: 1, detail: 1 }); return; }
     if (p.glowScale !== undefined) PERF.glowScale = p.glowScale;
     if (p.particleCap !== undefined) PERF.particleCap = p.particleCap;
     if (p.particleScale !== undefined) PERF.particleScale = p.particleScale;
     if (p.trailMax !== undefined) PERF.trailMax = p.trailMax;
     if (p.ballScale !== undefined) PERF.ballScale = p.ballScale;
+    if (p.detail !== undefined) PERF.detail = p.detail;
   }
+  // shadowBlur — самая дорогая операция растеризации: в Chromium она часто
+  // программная и на слабом ноутбуке один кадр с сотнями теней вешает вкладку.
+  // Поэтому тени живут только в экспортном качестве (glowScale >= 1), в
+  // предпросмотре свечение дают спрайты шариков и широкие прозрачные линии.
+  function shadowVal(v) { return PERF.glowScale >= 1 ? v : 0; }
 
   // Звуковые события: приложение подписывается через FX.onSound.
   function emit(type, pitch) {
@@ -96,8 +115,11 @@
     const sc = Math.round(clamp(Math.abs(ctx.getTransform().a) || 1, 0.25, 1) * 20) / 20;
     const c = zoneBgCache;
     if (!c || c.w !== w || c.h !== h || c.sc !== sc || (c.bg !== s.bg && now - c.at > 250)) {
-      const cv = document.createElement('canvas');
-      cv.width = Math.max(2, Math.round(w * sc)); cv.height = Math.max(2, Math.round(h * sc));
+      // переиспользуем тот же канвас: мутации палитры обновляют фон каждые
+      // 250 мс, и новые канвасы на каждый апдейт — лишняя нагрузка на GC/GPU
+      const cv = (c && c.cv) || document.createElement('canvas');
+      const cw = Math.max(2, Math.round(w * sc)), ch = Math.max(2, Math.round(h * sc));
+      if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
       const g2 = cv.getContext('2d');
       g2.setTransform(sc, 0, 0, sc, 0, 0);
       const g = g2.createRadialGradient(w / 2, h / 2, 40, w / 2, h / 2, Math.max(w, h) * 0.75);
@@ -131,29 +153,48 @@
     ctx.restore();
   }
 
+  const partPool = [];
   function burst(st, px, py, hue, n, power) {
     n = Math.max(1, Math.round(n * PERF.particleScale));
     for (let i = 0; i < n; i++) {
       const a = st.rand() * TAU;
       const v = (0.25 + st.rand() * 0.95) * (power || 380);
-      st.parts.push({
-        x: px, y: py,
-        vx: Math.cos(a) * v, vy: Math.sin(a) * v - 90,
-        life: 0.55 + st.rand() * 0.65, age: 0,
-        r: 3 + st.rand() * 7,
-        hue: hue + (st.rand() - 0.5) * 70,
-        rect: st.rand() > 0.55,
-        rot: st.rand() * TAU, vr: (st.rand() - 0.5) * 16,
-      });
+      const p = partPool.pop() || {};
+      p.x = px; p.y = py;
+      p.vx = Math.cos(a) * v; p.vy = Math.sin(a) * v - 90;
+      p.life = 0.55 + st.rand() * 0.65; p.age = 0;
+      p.r = 3 + st.rand() * 7;
+      p.hue = hue + (st.rand() - 0.5) * 70;
+      p.rect = st.rand() > 0.55;
+      p.rot = st.rand() * TAU; p.vr = (st.rand() - 0.5) * 16;
+      st.parts.push(p);
     }
-    if (st.parts.length > PERF.particleCap) st.parts.splice(0, st.parts.length - PERF.particleCap);
+    if (st.parts.length > PERF.particleCap) {
+      const drop = st.parts.splice(0, st.parts.length - PERF.particleCap);
+      for (const p of drop) if (partPool.length < 900) partPool.push(p);
+    }
+  }
+  // точка трейла без аллокации: переиспользуем самую старую
+  function pushTrail(b, px, py) {
+    if (PERF.trailMax <= 0) { if (b.trail.length) b.trail.length = 0; return; }
+    if (b.trail.length >= PERF.trailMax) {
+      const p = b.trail.shift();
+      p.x = px; p.y = py;
+      b.trail.push(p);
+    } else {
+      b.trail.push({ x: px, y: py });
+    }
   }
 
   function drawParts(ctx, st, dt) {
     for (let i = st.parts.length - 1; i >= 0; i--) {
       const p = st.parts[i];
       p.age += dt;
-      if (p.age >= p.life) { st.parts.splice(i, 1); continue; }
+      if (p.age >= p.life) {
+        st.parts.splice(i, 1);
+        if (partPool.length < 900) partPool.push(p);
+        continue;
+      }
       p.vy += 780 * dt;
       p.x += p.vx * dt; p.y += p.vy * dt;
       p.rot += p.vr * dt;
@@ -161,7 +202,7 @@
       ctx.save();
       ctx.translate(p.x, p.y); ctx.rotate(p.rot);
       ctx.fillStyle = hsl(p.hue, 100, 64, a);
-      ctx.shadowColor = hsl(p.hue, 100, 60, a); ctx.shadowBlur = (10) * PERF.glowScale;
+      ctx.shadowColor = hsl(p.hue, 100, 60, a); ctx.shadowBlur = shadowVal(10);
       if (p.rect) ctx.fillRect(-p.r, -p.r * 0.45, p.r * 2, p.r * 0.9);
       else { ctx.beginPath(); ctx.arc(0, 0, p.r * 0.72, 0, TAU); ctx.fill(); }
       ctx.restore();
@@ -186,8 +227,7 @@
     b.cool = Math.max(0, b.cool - dt);
     b.squash = Math.max(0, b.squash - dt * 7);
     b.flash = Math.max(0, b.flash - dt * 5);
-    b.trail.push({ x: b.x, y: b.y });
-    if (b.trail.length > PERF.trailMax) b.trail.shift();
+    pushTrail(b, b.x, b.y);
   }
 
   // Спрайт шарика кэшируется по оттенку: градиент + блик + мягкое свечение
@@ -220,8 +260,13 @@
   }
 
   function drawSpriteBall(ctx, px, py, r, hue) {
-    const d = r * 160 / 52;
-    ctx.drawImage(ballSprite(hue), px - d / 2, py - d / 2, d, d);
+    if (PERF.glowScale >= 1) {
+      const d = r * 160 / 52;
+      ctx.drawImage(ballSprite(hue), px - d / 2, py - d / 2, d, d);
+    } else {
+      const body = r * 2.7;
+      ctx.drawImage(ballSprite(hue), 18, 18, 124, 124, px - body / 2, py - body / 2, body, body);
+    }
   }
 
   function drawBall(ctx, b, withTrail) {
@@ -245,13 +290,14 @@
     ctx.rotate(b.squashAng);
     ctx.scale(1 - sq, 1 + sq * 0.72);
     // спрайт 160px, тело радиусом 52: масштаб под радиус шарика
-    const d = b.r * 160 / 52;
-    if (PERF.glowScale > 0) {
+    if (PERF.glowScale >= 1) {
+      const d = b.r * 160 / 52;
       ctx.drawImage(ballSprite(b.hue), -d / 2, -d / 2, d, d);
     } else {
-      // быстрый режим: тело без свечения, спрайт обрезан по телу
-      const body = b.r * 2;
-      ctx.drawImage(ballSprite(b.hue), 28, 28, 104, 104, -body / 2, -body / 2, body, body);
+      // предпросмотр: спрайт обрезан по телу с небольшим ореолом —
+      // полное свечение на сотне шариков даёт огромный overdraw
+      const body = b.r * 2.7;
+      ctx.drawImage(ballSprite(b.hue), 18, 18, 124, 124, -body / 2, -body / 2, body, body);
     }
     if (b.flash > 0.03) {
       ctx.beginPath(); ctx.arc(0, 0, b.r, 0, TAU);
@@ -262,13 +308,23 @@
 
   // Мягкий лимит шариков: при переполнении самые старые растворяются,
   // поток рождений не останавливается никогда.
-  function recycleBalls(st, cap) {
+  function recycleBalls(st, cap, dt) {
     cap = Math.max(14, Math.round(cap * PERF.ballScale));
-    const alive = st.balls.filter(b => !b.fading);
-    if (alive.length > cap) {
-      alive.sort((a, b) => b.age - a.age)
-        .slice(0, alive.length - cap)
-        .forEach(b => { b.fading = 0.0001; });
+    // filter+sort по всем шарикам каждый кадр — аллокации и O(n log n) ради
+    // редкого события; проверяем переполнение 4 раза в секунду
+    st.recycleT = (st.recycleT || 0) - (dt || 0.033);
+    if (st.recycleT <= 0) {
+      st.recycleT = 0.25;
+      let alive = 0;
+      for (const b of st.balls) if (!b.fading) alive++;
+      if (alive > cap) {
+        let excess = alive - cap;
+        // самые старые — в начале массива: растворяем с начала, без сортировки
+        for (const b of st.balls) {
+          if (excess <= 0) break;
+          if (!b.fading) { b.fading = 0.0001; excess--; }
+        }
+      }
     }
     for (let i = st.balls.length - 1; i >= 0; i--) {
       if (st.balls[i].fading > 0.7) st.balls.splice(i, 1);
@@ -468,7 +524,7 @@
       // столкновения шариков между собой (пока их немного)
       if (st.balls.length <= 80) collidePairs(st.balls);
       // лимит мягкий: старые растворяются, удвоение идёт вечно
-      recycleBalls(st, st.cap);
+      recycleBalls(st, st.cap, dt);
     }
 
     drawRing(ctx, cx, cy, R, 0, 0, 10, rgba(s.color2, 0.95), 20);
@@ -477,7 +533,7 @@
     ctx.beginPath();
     ctx.arc(cx, cy, R, st.gate - gateHalf, st.gate + gateHalf);
     ctx.strokeStyle = '#22ff88'; ctx.lineWidth = 17; ctx.lineCap = 'round';
-    ctx.shadowColor = '#22ff88'; ctx.shadowBlur = (30) * PERF.glowScale;
+    ctx.shadowColor = '#22ff88'; ctx.shadowBlur = shadowVal(30);
     ctx.stroke();
     ctx.restore();
     const gx = cx + Math.cos(st.gate) * (R + 44), gy = cy + Math.sin(st.gate) * (R + 44);
@@ -575,7 +631,7 @@
         ctx.save();
         ctx.strokeStyle = hsl(seg.hue, 100, 60);
         ctx.lineWidth = 13; ctx.lineCap = 'round';
-        ctx.shadowColor = hsl(seg.hue, 100, 60); ctx.shadowBlur = (22) * PERF.glowScale;
+        ctx.shadowColor = hsl(seg.hue, 100, 60); ctx.shadowBlur = shadowVal(22);
         ctx.beginPath(); ctx.moveTo(sx + 8, row.y); ctx.lineTo(ex - 8, row.y); ctx.stroke();
         ctx.restore();
         bigCounter(ctx, (sx + ex) / 2, row.y - 40, String(seg.mult), hsl(seg.hue, 100, 68), 52);
@@ -646,12 +702,12 @@
       }
       st.balls.push(...newborn);
       // лимит мягкий: старые растворяются, каскад продолжается вечно
-      recycleBalls(st, st.cap);
+      recycleBalls(st, st.cap, dt);
     }
 
     ctx.save();
     ctx.strokeStyle = rgba(s.color2, 0.9); ctx.lineWidth = 8;
-    ctx.shadowColor = s.color2; ctx.shadowBlur = (18) * PERF.glowScale;
+    ctx.shadowColor = s.color2; ctx.shadowBlur = shadowVal(18);
     roundRectPath(ctx, ax, ay, aw, ah, 42); ctx.stroke();
     ctx.restore();
     st.balls.forEach((b, i) => drawBall(ctx, b, i < 30));
@@ -849,7 +905,7 @@
       ctx.arc(cx, cy, R0, a0 + 0.025, a0 + TAU / SEG - 0.025);
       ctx.strokeStyle = hsl(hue, 100, st.segs[i] >= 2 ? 60 : 56);
       ctx.lineWidth = 15; ctx.lineCap = 'round';
-      ctx.shadowColor = hsl(hue, 100, 60); ctx.shadowBlur = (16) * PERF.glowScale;
+      ctx.shadowColor = hsl(hue, 100, 60); ctx.shadowBlur = shadowVal(16);
       ctx.stroke();
       ctx.restore();
     }
@@ -956,23 +1012,24 @@
     }
     ctx.save();
     ctx.strokeStyle = rgba(s.color2, 0.85); ctx.lineWidth = 7;
-    ctx.shadowColor = s.color2; ctx.shadowBlur = (16) * PERF.glowScale;
+    ctx.shadowColor = s.color2; ctx.shadowBlur = shadowVal(16);
     roundRectPath(ctx, ax, ay, aw, ah, 42); ctx.stroke();
     ctx.restore();
     // линии паутины
     const pts = st.points;
     ctx.save();
     ctx.lineCap = 'round';
-    for (let i = 1; i < pts.length; i++) {
+    const lineStep = PERF.detail >= 1 ? 1 : 2;
+    for (let i = lineStep; i < pts.length; i += lineStep) {
       const a = i / pts.length;
       ctx.beginPath();
-      ctx.moveTo(pts[i - 1].x, pts[i - 1].y);
+      ctx.moveTo(pts[i - lineStep].x, pts[i - lineStep].y);
       ctx.lineTo(pts[i].x, pts[i].y);
       ctx.strokeStyle = hsl(pts[i].hue, 100, 64, 0.16 + a * 0.8);
       ctx.lineWidth = 2.5 + a * 3.5;
-      ctx.shadowColor = hsl(pts[i].hue, 100, 62, a); ctx.shadowBlur = (8) * PERF.glowScale;
+      ctx.shadowColor = hsl(pts[i].hue, 100, 62, a); ctx.shadowBlur = shadowVal(8);
       ctx.stroke();
-      if (i >= 6) { // хорды через несколько точек — геометрическая паутина
+      if (i >= 6 && PERF.detail >= 0.6) { // хорды через несколько точек — геометрическая паутина
         ctx.beginPath();
         ctx.moveTo(pts[i - 6].x, pts[i - 6].y);
         ctx.lineTo(pts[i].x, pts[i].y);
@@ -1106,8 +1163,7 @@
         const [px, py] = pos(b.p);
         b.x = px; b.y = py;
         b.flash = Math.max(0, b.flash - dt * 4);
-        b.trail.push({ x: px, y: py });
-        if (b.trail.length > PERF.trailMax) b.trail.shift();
+        pushTrail(b, px, py);
       });
     }
 
@@ -1121,7 +1177,7 @@
       ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1);
       ctx.strokeStyle = hsl(p1 * 360, 100, 60, 0.85);
       ctx.lineWidth = 13;
-      ctx.shadowColor = hsl(p1 * 360, 100, 60); ctx.shadowBlur = (12) * PERF.glowScale;
+      ctx.shadowColor = hsl(p1 * 360, 100, 60); ctx.shadowBlur = shadowVal(12);
       ctx.stroke();
     }
     ctx.restore();
@@ -1132,7 +1188,7 @@
       ctx.beginPath(); ctx.arc(gx, gy, 34, 0, TAU);
       ctx.fillStyle = 'rgba(0,0,0,0.72)'; ctx.fill();
       ctx.strokeStyle = hsl(hue, 100, 62); ctx.lineWidth = 5;
-      ctx.shadowColor = hsl(hue, 100, 62); ctx.shadowBlur = (16) * PERF.glowScale;
+      ctx.shadowColor = hsl(hue, 100, 62); ctx.shadowBlur = shadowVal(16);
       ctx.stroke();
       ctx.restore();
       bigCounter(ctx, gx, gy, label, hsl(hue, 100, 72), 34);
@@ -1141,7 +1197,7 @@
     ctx.save();
     ctx.beginPath(); ctx.arc(cx, cy, 30 + Math.sin(t * 5) * 4, 0, TAU);
     ctx.fillStyle = '#ffffff';
-    ctx.shadowColor = '#ffffff'; ctx.shadowBlur = (42) * PERF.glowScale;
+    ctx.shadowColor = '#ffffff'; ctx.shadowBlur = shadowVal(42);
     ctx.fill();
     ctx.restore();
 
@@ -1152,12 +1208,15 @@
 
   /* ================= 12. Спираль ×N: умножение в конце трека ================= */
   function spiralMultiply(ctx, x, y, w, h, t, s) {
-    // чёрный фон как в исходном TikTok-формате
-    const bg = ctx.createRadialGradient(x + w / 2, y + h / 2, 30, x + w / 2, y + h / 2, Math.max(w, h) * 0.72);
-    bg.addColorStop(0, '#070707');
-    bg.addColorStop(0.62, '#020202');
-    bg.addColorStop(1, '#000000');
-    ctx.fillStyle = bg;
+    // чёрный фон как в исходном TikTok-формате: градиент кэшируем по размеру
+    if (!spiralMultiply._bg || spiralMultiply._bgW !== w || spiralMultiply._bgH !== h) {
+      const bg = ctx.createRadialGradient(x + w / 2, y + h / 2, 30, x + w / 2, y + h / 2, Math.max(w, h) * 0.72);
+      bg.addColorStop(0, '#070707');
+      bg.addColorStop(0.62, '#020202');
+      bg.addColorStop(1, '#000000');
+      spiralMultiply._bg = bg; spiralMultiply._bgW = w; spiralMultiply._bgH = h;
+    }
+    ctx.fillStyle = spiralMultiply._bg;
     ctx.fillRect(x, y, w, h);
 
     const mult = clamp(Math.round(s.multiplier ?? s.count) || 3, 2, 10);
@@ -1281,15 +1340,14 @@
         const [px, py] = pos(b.p, -b.r * 0.68 + b.laneJitter);
         b.x = px; b.y = py;
         if (b.p >= 0) {
-          b.trail.push({ x: px, y: py });
-          if (b.trail.length > PERF.trailMax) b.trail.shift();
+          pushTrail(b, px, py);
         } else {
           b.trail.length = 0;
         }
       }
 
       if (additions.length) st.balls.push(...additions);
-      recycleBalls(st, 96);
+      recycleBalls(st, 96, dt);
       if (!st.balls.some(b => !b.fading)) {
         st.balls.push(makeSpiralBall(st, 0, 0, st.multiplies * 47, st.multiplies % 2));
       }
@@ -1297,25 +1355,40 @@
       st.balls.forEach(b => { b.hue = baseHues[b.base] + b.hueOffset; });
     }
 
-    // белый спиральный трек
-    const drawTrack = (width, style, blur) => {
-      ctx.save();
-      ctx.beginPath();
-      const steps = 420;
-      for (let i = 0; i <= steps; i++) {
-        const [px, py] = pos(i / steps, 0);
-        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    // белый спиральный трек статичен: рисуем один раз в офскрин и копируем.
+    // Раньше 420 точек дважды stroke с shadowBlur на каждый кадр.
+    {
+      const sc = Math.round(clamp(Math.abs(ctx.getTransform().a) || 1, 0.25, 1) * 20) / 20;
+      const key = [Math.round(w), Math.round(h), sc, PERF.glowScale >= 1 ? 1 : 0].join('|');
+      if (!st.trackCache || st.trackCache.key !== key) {
+        const cv = (st.trackCache && st.trackCache.cv) || document.createElement('canvas');
+        const cw = Math.max(2, Math.round(w * sc)), ch = Math.max(2, Math.round(h * sc));
+        if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
+        const g2 = cv.getContext('2d');
+        g2.setTransform(sc, 0, 0, sc, -x * sc, -y * sc);
+        g2.clearRect(x, y, w, h);
+        const drawTrack = (width, style, blur) => {
+          g2.save();
+          g2.beginPath();
+          const steps = 420;
+          for (let i = 0; i <= steps; i++) {
+            const [px, py] = pos(i / steps, 0);
+            if (i === 0) g2.moveTo(px, py); else g2.lineTo(px, py);
+          }
+          g2.strokeStyle = style;
+          g2.lineWidth = width;
+          g2.lineCap = 'round';
+          g2.lineJoin = 'round';
+          if (blur) { g2.shadowColor = 'rgba(255,255,255,0.85)'; g2.shadowBlur = shadowVal(blur); }
+          g2.stroke();
+          g2.restore();
+        };
+        drawTrack(13, 'rgba(255,255,255,0.13)', 18);
+        drawTrack(6.5, '#f8fafc', 7);
+        st.trackCache = { cv, key };
       }
-      ctx.strokeStyle = style;
-      ctx.lineWidth = width;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      if (blur) { ctx.shadowColor = 'rgba(255,255,255,0.85)'; ctx.shadowBlur = (blur) * PERF.glowScale; }
-      ctx.stroke();
-      ctx.restore();
-    };
-    drawTrack(13, 'rgba(255,255,255,0.13)', 18);
-    drawTrack(6.5, '#f8fafc', 7);
+      ctx.drawImage(st.trackCache.cv, x, y, w, h);
+    }
 
     // старт в центре и ворота в конце спирали; точки вокруг ворот = множитель
     const [sx, sy] = pos(0, 0);
@@ -1323,7 +1396,7 @@
     ctx.beginPath(); ctx.arc(sx, sy, 13 + Math.sin(t * 4) * 1.5, 0, TAU);
     ctx.strokeStyle = 'rgba(255,255,255,0.78)';
     ctx.lineWidth = 4;
-    ctx.shadowColor = '#ffffff'; ctx.shadowBlur = (14) * PERF.glowScale;
+    ctx.shadowColor = '#ffffff'; ctx.shadowBlur = shadowVal(14);
     ctx.stroke();
     ctx.restore();
 
@@ -1334,7 +1407,7 @@
     ctx.fillStyle = 'rgba(0,0,0,0.78)'; ctx.fill();
     ctx.strokeStyle = hsl(gateHue, 100, 68);
     ctx.lineWidth = 6;
-    ctx.shadowColor = hsl(gateHue, 100, 62); ctx.shadowBlur = (26) * PERF.glowScale;
+    ctx.shadowColor = hsl(gateHue, 100, 62); ctx.shadowBlur = shadowVal(26);
     ctx.stroke();
     ctx.shadowBlur = 0;
     for (let i = 0; i < mult; i++) {
@@ -1361,7 +1434,7 @@
     metal.addColorStop(0.78, '#6b7280');
     metal.addColorStop(1, '#374151');
     ctx.shadowColor = 'rgba(0,0,0,0.72)';
-    ctx.shadowBlur = (18) * PERF.glowScale;
+    ctx.shadowBlur = shadowVal(18);
     ctx.shadowOffsetY = 7;
     ctx.fillStyle = metal;
     ctx.beginPath();
@@ -1415,7 +1488,7 @@
     ctx.fillStyle = hub; ctx.fill();
     ctx.strokeStyle = 'rgba(255,255,255,0.72)';
     ctx.lineWidth = 3;
-    ctx.shadowColor = 'rgba(255,255,255,0.55)'; ctx.shadowBlur = (16) * PERF.glowScale;
+    ctx.shadowColor = 'rgba(255,255,255,0.55)'; ctx.shadowBlur = shadowVal(16);
     ctx.stroke();
     ctx.restore();
     bigCounter(ctx, cx, cy + 1, String(alive), '#ffffff', alive >= 100 ? 34 : 44);
@@ -1494,7 +1567,7 @@
       ctx.save();
       ctx.beginPath(); ctx.arc(peg.x, peg.y, 11 + peg.flash * 4, 0, TAU);
       ctx.fillStyle = hsl(peg.hue, 100, 62 + peg.flash * 22);
-      ctx.shadowColor = hsl(peg.hue, 100, 62); ctx.shadowBlur = (14 + peg.flash * 22) * PERF.glowScale;
+      ctx.shadowColor = hsl(peg.hue, 100, 62); ctx.shadowBlur = shadowVal(14 + peg.flash * 22);
       ctx.fill();
       ctx.restore();
       peg.flash = Math.max(0, peg.flash - dt * 5);
@@ -1506,7 +1579,7 @@
       const hue = mult >= 10 ? 45 : mult >= 5 ? 320 : mult >= 2 ? 160 : 0;
       ctx.save();
       ctx.fillStyle = hsl(hue, 92, 30 + flash * 30, 0.92);
-      ctx.shadowColor = hsl(hue, 100, 60); ctx.shadowBlur = (12 + flash * 30) * PERF.glowScale;
+      ctx.shadowColor = hsl(hue, 100, 60); ctx.shadowBlur = shadowVal(12 + flash * 30);
       roundRectPath(ctx, bx + 5, y + h - 100, binW - 10, 82, 16);
       ctx.fill();
       ctx.restore();
@@ -1540,10 +1613,11 @@
     }
     const pt = p => [cx + Math.sin(fa * p + delta) * A, cy + Math.sin(fb * p) * B];
     // призрачные прошлые узоры
-    for (let ghost = 3; ghost >= 1; ghost--) {
+    const ghostCount = PERF.detail >= 1 ? 3 : PERF.detail >= 0.6 ? 2 : 1;
+    for (let ghost = ghostCount; ghost >= 1; ghost--) {
       ctx.save();
       ctx.beginPath();
-      const steps = 220;
+      const steps = Math.round(220 * PERF.detail);
       for (let i = 0; i <= steps; i++) {
         const p = i / steps * TAU;
         const gx = cx + Math.sin(fa * p + delta - ghost * 0.35) * A;
@@ -1555,8 +1629,9 @@
       ctx.stroke();
       ctx.restore();
     }
-    // светящаяся кривая с градиентом по длине
-    const steps = 340;
+    // светящаяся кривая с градиентом по длине: сегменты режем по detail,
+    // 340 отдельных stroke на кадр — главный расход этого эффекта
+    const steps = Math.round(340 * PERF.detail);
     ctx.save();
     ctx.lineCap = 'round';
     for (let i = 1; i <= steps; i++) {
@@ -1565,7 +1640,7 @@
       ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1);
       ctx.strokeStyle = hsl(st.hue + p1 * 57, 100, 64, 0.9);
       ctx.lineWidth = 7;
-      ctx.shadowColor = hsl(st.hue + p1 * 57, 100, 62); ctx.shadowBlur = (14) * PERF.glowScale;
+      ctx.shadowColor = hsl(st.hue + p1 * 57, 100, 62); ctx.shadowBlur = shadowVal(14);
       ctx.stroke();
     }
     ctx.restore();
@@ -1577,7 +1652,7 @@
       ctx.beginPath();
       ctx.arc(px, py, 4 + 17 * s.size * k, 0, TAU);
       ctx.fillStyle = hsl(st.hue + headP * 57, 100, 70, k * 0.85);
-      ctx.shadowColor = hsl(st.hue, 100, 65); ctx.shadowBlur = (i === 0 ? 34 : 10) * PERF.glowScale;
+      ctx.shadowColor = hsl(st.hue, 100, 65); ctx.shadowBlur = shadowVal(i === 0 ? 34 : 10);
       ctx.fill();
     }
     ctx.shadowBlur = 0;
@@ -1606,7 +1681,7 @@
     ctx.save();
     ctx.strokeStyle = 'rgba(255,255,255,0.75)';
     ctx.lineWidth = 8; ctx.lineCap = 'round';
-    ctx.shadowColor = '#ffffff'; ctx.shadowBlur = (12) * PERF.glowScale;
+    ctx.shadowColor = '#ffffff'; ctx.shadowBlur = shadowVal(12);
     ctx.beginPath(); ctx.moveTo(x + 50, topY); ctx.lineTo(x + w - 50, topY); ctx.stroke();
     ctx.restore();
     for (let i = 0; i < n; i++) {
@@ -1678,8 +1753,7 @@
       const arc = Math.sin(st.p * Math.PI) * (105 + dist * 17);
       st.ball.x = bx;
       st.ball.y = keyTop - 26 - arc;
-      st.ball.trail.push({ x: bx, y: st.ball.y });
-      if (st.ball.trail.length > PERF.trailMax) st.ball.trail.shift();
+      pushTrail(st.ball, bx, st.ball.y);
       Object.keys(st.press).forEach(k => {
         st.press[k] = Math.max(0, st.press[k] - dt * 3.2);
         if (st.press[k] <= 0) delete st.press[k];
@@ -1697,7 +1771,7 @@
       ctx.save();
       ctx.fillStyle = press > 0 ? hsl(i * 26, 100, 70) : st.keyGrad;
       ctx.shadowColor = press > 0 ? hsl(i * 26, 100, 62) : 'rgba(0,0,0,0.5)';
-      ctx.shadowBlur = (press > 0 ? 34 : 8) * PERF.glowScale;
+      ctx.shadowBlur = shadowVal(press > 0 ? 34 : 8);
       roundRectPath(ctx, kx + 3, keyTop + press * 12, kw - 6, keyH - press * 12, 14);
       ctx.fill();
       ctx.restore();
@@ -1707,7 +1781,7 @@
       const kx = x + 40 + (i + 1) * kw;
       ctx.save();
       ctx.fillStyle = '#111827';
-      ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = (10) * PERF.glowScale;
+      ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = shadowVal(10);
       roundRectPath(ctx, kx - kw * 0.3, keyTop, kw * 0.6, keyH * 0.58, 10);
       ctx.fill();
       ctx.restore();
@@ -1775,7 +1849,7 @@
         ctx.strokeStyle = hsl(hue, 100, 60, 0.30 + (5 - ring) * 0.11);
         ctx.lineWidth = 13 - ring;
         ctx.lineCap = 'round';
-        ctx.shadowColor = hsl(hue, 100, 60); ctx.shadowBlur = (18) * PERF.glowScale;
+        ctx.shadowColor = hsl(hue, 100, 60); ctx.shadowBlur = shadowVal(18);
         ctx.stroke();
         ctx.restore();
       }
@@ -1786,7 +1860,7 @@
     ctx.beginPath(); ctx.arc(cx, cy, coreR * 1.24, 0, TAU);
     ctx.strokeStyle = hsl(42, 100, 66 + st.flash * 22);
     ctx.lineWidth = 7;
-    ctx.shadowColor = hsl(42, 100, 62); ctx.shadowBlur = (36 + st.flash * 50) * PERF.glowScale;
+    ctx.shadowColor = hsl(42, 100, 62); ctx.shadowBlur = shadowVal(36 + st.flash * 50);
     ctx.stroke();
     ctx.beginPath(); ctx.arc(cx, cy, coreR, 0, TAU);
     ctx.fillStyle = '#000000';
@@ -1853,7 +1927,7 @@
     // арена
     ctx.save();
     ctx.strokeStyle = rgba(s.color2, 0.8); ctx.lineWidth = 7;
-    ctx.shadowColor = s.color2; ctx.shadowBlur = (16) * PERF.glowScale;
+    ctx.shadowColor = s.color2; ctx.shadowBlur = shadowVal(16);
     roundRectPath(ctx, ax, ay, aw, ah, 42); ctx.stroke();
     ctx.restore();
     // еда
@@ -2029,7 +2103,7 @@
         ctx.beginPath(); ctx.arc(px, y + h - 118, 11, 0, TAU);
         ctx.fillStyle = k < r.escaped ? hsl(r.hue, 100, 62) : 'rgba(255,255,255,0.18)';
         ctx.shadowColor = hsl(r.hue, 100, 62);
-        ctx.shadowBlur = (k < r.escaped ? 16 : 0) * PERF.glowScale;
+        ctx.shadowBlur = shadowVal(k < r.escaped ? 16 : 0);
         ctx.fill();
         ctx.shadowBlur = 0;
       }
@@ -2048,7 +2122,7 @@
       ctx.beginPath(); ctx.arc(wx, y + 122, 86 + Math.sin(t * 14) * 7, 0, TAU);
       ctx.strokeStyle = hsl(st.racers[st.winner].hue, 100, 68);
       ctx.lineWidth = 8;
-      ctx.shadowColor = hsl(st.racers[st.winner].hue, 100, 62); ctx.shadowBlur = (34) * PERF.glowScale;
+      ctx.shadowColor = hsl(st.racers[st.winner].hue, 100, 62); ctx.shadowBlur = shadowVal(34);
       ctx.stroke();
       ctx.restore();
     }
@@ -2087,6 +2161,17 @@
     // сброс состояния всех эффектов: офлайн-экспорт стартует детерминированно с нуля
     reset() {
       for (const id in states) delete states[id];
+    },
+    // при смене эффекта старые состояния не держим: 19 эффектов с шариками,
+    // частицами и кэшами треков — лишняя память на длинном сеансе
+    keepOnly(fxId) {
+      const map = {
+        'ring-escape': 'ringEscape', 'shrink-ring': 'shrinkRing',
+        'spiral-run': 'spiralRun', 'spiral-multiply': 'spiralMultiply',
+        'black-hole': 'blackHole',
+      };
+      const keep = map[fxId] || fxId;
+      for (const id in states) if (id !== keep) delete states[id];
     },
   };
 })();

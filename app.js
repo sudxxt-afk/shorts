@@ -60,13 +60,15 @@
      урезаны через FX.setPerf, а экспорт всегда в полном 1080×1920.
      Дополнительно адаптив: если кадр дорогой, разрешение само проседает. */
   const PREVIEW_QUALITY = {
-    fast:     { scale: 1 / 3, fps: 30, perf: { glowScale: 0,    particleCap: 120, particleScale: 0.45, trailMax: 6,  ballScale: 0.55 } },
-    balanced: { scale: 0.5,   fps: 30, perf: { glowScale: 0.45, particleCap: 260, particleScale: 0.7,  trailMax: 9,  ballScale: 0.75 } },
-    quality:  { scale: 0.75,  fps: 60, perf: { glowScale: 1,    particleCap: 500, particleScale: 1,    trailMax: 16, ballScale: 1 } },
+    fast:     { scale: 1 / 3, fps: 30, perf: { glowScale: 0,    particleCap: 120, particleScale: 0.45, trailMax: 6,  ballScale: 0.42, detail: 0.45 } },
+    balanced: { scale: 0.5,   fps: 30, perf: { glowScale: 0.45, particleCap: 260, particleScale: 0.7,  trailMax: 9,  ballScale: 0.58, detail: 0.65 } },
+    quality:  { scale: 0.75,  fps: 60, perf: { glowScale: 0.45, particleCap: 500, particleScale: 1,    trailMax: 16, ballScale: 1,    detail: 1 } },
   };
-  let dynScale = 1;          // адаптивный множитель 0.55..1 поверх качества
-  let frameEmaMs = 8;        // скользящее среднее времени отрисовки кадра
+  let dynScale = 1;          // адаптивный множитель поверх качества
+  let degradeLevel = 0;      // 0..3: авто-снижение деталей при дорогом кадре
+  let frameEmaMs = 8;        // скользящее среднее реального интервала кадров
   let framesSinceAdapt = 0;
+  let lastRafTs = 0;
   function previewScale() {
     return PREVIEW_QUALITY[state.previewQuality].scale * dynScale;
   }
@@ -74,7 +76,18 @@
     const sc = previewScale();
     const w = Math.round(W * sc), h = Math.round(H * sc);
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-    window.FX.setPerf(PREVIEW_QUALITY[state.previewQuality].perf);
+    const base = PREVIEW_QUALITY[state.previewQuality].perf;
+    // ступени деградации: сначала частицы/трейлы, потом шарики и детали,
+    // в пределе — минимум, но без зависания вкладки
+    const k = [1, 0.6, 0.35, 0.18][degradeLevel];
+    window.FX.setPerf({
+      glowScale: base.glowScale,
+      particleCap: Math.max(24, Math.round(base.particleCap * k)),
+      particleScale: base.particleScale * k,
+      trailMax: degradeLevel >= 2 ? 0 : Math.max(3, Math.round(base.trailMax * k)),
+      ballScale: base.ballScale * (degradeLevel >= 1 ? 0.7 : 1) * (degradeLevel >= 3 ? 0.7 : 1),
+      detail: base.detail * (degradeLevel >= 1 ? 0.7 : 1) * (degradeLevel >= 2 ? 0.6 : 1),
+    });
   }
   function applyFullSize() {
     if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
@@ -139,6 +152,7 @@
       b.className = 'fx-btn' + (state.effect === fx.id && state.effectOn ? ' active' : '');
       b.innerHTML = `<span class="ico">${fx.icon}</span>${fx.name}`;
       b.onclick = () => {
+        if (state.effect !== fx.id && window.FX.keepOnly) window.FX.keepOnly(fx.id);
         state.effect = fx.id; state.effectOn = true;
         $('effectOn').checked = true;
         buildEffectsGrid(); syncCountControl(); autosave();
@@ -714,28 +728,37 @@
     }
     if (state.safeZones && !forExport) drawSafeZones();
   }
+  let titleCache = { key: '', shown: [], widest: 0 };
   function drawTitle() {
     const text = state.title.trim();
     ctx.save();
     ctx.font = `800 ${state.titleSize}px Arial`;
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    // перенос по словам, максимум 3 строки
-    const maxW = W - 110;
-    const words = text.split(/\s+/);
-    const lines = [];
-    let line = '';
-    words.forEach(word => {
-      const test = line ? line + ' ' + word : word;
-      if (ctx.measureText(test).width > maxW && line) { lines.push(line); line = word; }
-      else line = test;
-    });
-    if (line) lines.push(line);
-    const shown = lines.slice(0, 3);
+    // перенос по словам кэшируем: measureText каждый кадр не нужен
+    const cacheKey = text + '|' + state.titleSize;
+    if (titleCache.key !== cacheKey) {
+      const maxW = W - 110;
+      const words = text.split(/\s+/);
+      const lines = [];
+      let line = '';
+      words.forEach(word => {
+        const test = line ? line + ' ' + word : word;
+        if (ctx.measureText(test).width > maxW && line) { lines.push(line); line = word; }
+        else line = test;
+      });
+      if (line) lines.push(line);
+      const shown = lines.slice(0, 3);
+      titleCache = {
+        key: cacheKey, shown,
+        widest: shown.length ? Math.max(...shown.map(l => ctx.measureText(l).width)) : 0,
+      };
+    }
+    const shown = titleCache.shown;
     const lh = state.titleSize * 1.22;
     const blockH = shown.length * lh;
     const top = 92;
     if (state.titleBgOn) {
-      const widest = Math.max(...shown.map(l => ctx.measureText(l).width));
+      const widest = titleCache.widest;
       ctx.globalAlpha = 0.72;
       ctx.fillStyle = state.titleBg;
       roundRectPath((W - widest) / 2 - 36, top - 22, widest + 72, blockH + 44, 28);
@@ -802,15 +825,25 @@
     const drawT0 = performance.now();
     drawFrame(state.exporting);
     const drawMs = performance.now() - drawT0;
-    // адаптив: дорого — проседаем разрешением, дёшево — возвращаемся
+    // Адаптив по РЕАЛЬНОМУ интервалу кадров: JS-отрисовка может возвращаться
+    // быстро, а растеризация/композитинг догоняют позже и вешают вкладку —
+    // старый замер только drawMs этого не видел и качество не снижалось.
     if (!state.exporting) {
-      frameEmaMs = frameEmaMs * 0.92 + drawMs * 0.08;
-      if (++framesSinceAdapt >= 90) {
+      const rafGap = lastRafTs ? ts - lastRafTs : 16.7;
+      const cost = Math.max(drawMs, Math.min(rafGap, 120) - 1000 / fpsCap + 16.7);
+      frameEmaMs = frameEmaMs * 0.9 + cost * 0.1;
+      if (++framesSinceAdapt >= 60) {
         framesSinceAdapt = 0;
-        if (frameEmaMs > 26 && dynScale > 0.55) { dynScale = Math.max(0.55, dynScale * 0.8); applyPreviewSize(); }
-        else if (frameEmaMs < 10 && dynScale < 1) { dynScale = Math.min(1, dynScale * 1.18); applyPreviewSize(); }
+        if (frameEmaMs > 30) {
+          if (dynScale > 0.42) { dynScale = Math.max(0.42, dynScale * 0.78); applyPreviewSize(); }
+          else if (degradeLevel < 3) { degradeLevel++; applyPreviewSize(); }
+        } else if (frameEmaMs < 13) {
+          if (degradeLevel > 0) { degradeLevel--; applyPreviewSize(); }
+          else if (dynScale < 1) { dynScale = Math.min(1, dynScale * 1.18); applyPreviewSize(); }
+        }
       }
     }
+    lastRafTs = ts;
     // DOM синхронизируем 4 раза/сек, а не каждый кадр
     if (duration() && ts - lastDomSync > 250) {
       lastDomSync = ts;
@@ -1021,6 +1054,11 @@
     while (saveState.usedNames.has(numberedName(filename, n))) n++;
     const name = numberedName(filename, n);
     saveState.usedNames.add(name);
+    if (saveState.usedNames.size > 400) {
+      // Set растёт весь сеанс: держим только последние имена
+      const it = saveState.usedNames.values();
+      for (let i = 0; i < 200; i++) saveState.usedNames.delete(it.next().value);
+    }
     return name;
   }
   function downloadBlob(blob, filename) {
@@ -1833,7 +1871,7 @@
         const minGap = (FX_SOUND_MIN_GAP[type] ?? 60) / 1000;
         if (fxLastAt[type] !== undefined && curFrameT - fxLastAt[type] < minGap) return;
         fxLastAt[type] = curFrameT;
-        if (fxEvents.length < 200000) fxEvents.push({ type, pitch, t: curFrameT });
+        if (fxEvents.length < 60000) fxEvents.push({ type, pitch, t: curFrameT });
       };
 
       const t0 = performance.now();
