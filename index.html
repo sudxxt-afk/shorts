@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Shorts Залипалки — редактор</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
-<link rel="stylesheet" href="style.css?v=18">
+<link rel="stylesheet" href="style.css?v=19">
 </head>
 <body>
 <header class="topbar">
@@ -253,6 +253,15 @@
         <p class="hint">Стабильный путь: запусти сайт одной командой python3 server.py — экспорт пойдёт через локальный ffmpeg офлайн, каждый кадр гарантированно в файле, готовые ролики также лягут в папку exports. Быстрый браузерный движок рендерит покадрово, кадров не теряет. Обычный пишет в реальном времени: ролик на 40 секунд пишется 40 секунд, вкладку не сворачивать. Во время обычного экспорта покажу реальный fps рендера: если он ниже выбранного, файл будет дёргаться, включи лёгкий режим 720×1280.</p>
       </section>
       <section class="card">
+        <h2>🧾 Логи</h2>
+        <p class="hint" id="logsHint">Каждый экспорт пишется отдельным файлом в папку logs/ на сервере, плюс общий журнал export.log. Рендер предпросмотра: время кадра, fps, адаптивное разрешение, воркер эффекта, пропуски и ошибки — сессионный лог и общий render.log, с ротацией.</p>
+        <div class="row btns">
+          <button class="btn" id="btnLastExportLog" disabled>🧾 Лог последнего экспорта</button>
+          <button class="btn" id="btnRenderLog">📈 Лог рендера сессии</button>
+          <button class="btn ghost" id="btnCopyRenderLog">📋 Копировать рендер-лог</button>
+        </div>
+      </section>
+      <section class="card">
         <h2>✅ Последние экспорты</h2>
         <div id="exportHistory" class="export-history"><p class="hint">Пока ничего не экспортировалось. После экспорта здесь будут имя файла, размер, папка и время.</p></div>
       </section>
@@ -272,9 +281,23 @@
 <video id="srcVideo" playsinline crossorigin="anonymous" hidden></video>
 <div id="saveResult" class="save-result" hidden></div>
 <div id="toast" class="toast" hidden></div>
+<div id="logViewer" class="log-viewer" hidden>
+  <div class="log-viewer-card">
+    <div class="log-viewer-head">
+      <h3 id="logViewerTitle">Лог</h3>
+      <button class="btn ghost small" id="btnLogViewerClose">✕</button>
+    </div>
+    <pre id="logViewerText"></pre>
+    <div class="row btns">
+      <button class="btn primary" id="btnLogViewerCopy">📋 Копировать лог</button>
+      <button class="btn" id="btnLogViewerDownload">⬇ Скачать .log</button>
+      <button class="btn ghost" id="btnLogViewerOpen" hidden>↗ Открыть файл на сервере</button>
+    </div>
+  </div>
+</div>
 
-<script src="perf.js?v=18"></script>
-<script src="effects.js?v=18"></script>
-<script src="app.js?v=18"></script>
+<script src="perf.js?v=19"></script>
+<script src="effects.js?v=19"></script>
+<script src="app.js?v=19"></script>
 </body>
 </html>

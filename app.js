@@ -122,7 +122,7 @@
      недоступен/упал — честный фолбэк на отрисовку в главном потоке. */
   const fxWorker = {
     worker: null, ready: false, busy: false, seq: 0,
-    lastFrame: null, lastKey: '', pending: new Map(),
+    lastFrame: null, lastKey: '', pending: new Map(), starts: new Map(),
   };
   function fxSettings() {
     return {
@@ -147,9 +147,11 @@
   }
   function fxWorkerSetPerf(perf) { fxWorkerPost({ type: 'perf', perf }); }
   function requestFxFrame(zonePx, scale, t, progressValue, awaitable) {
-    if (!fxWorker.ready || fxWorker.busy) return null;
+    if (!fxWorker.ready) return null;
+    if (fxWorker.busy) { diag.workerSkipped++; diag.win.workerSkipped++; return null; }
     const seq = ++fxWorker.seq;
     fxWorker.busy = true;
+    fxWorker.starts.set(seq, performance.now());
     const key = fxWorkerKey(zonePx, scale);
     let promise = null;
     if (awaitable) {
@@ -166,6 +168,8 @@
     } catch (e) {
       fxWorker.busy = false;
       fxWorker.pending.delete(seq);
+      fxWorker.starts.delete(seq);
+      diag.renderError('fx-worker postMessage: ' + errText(e));
       return null;
     }
     return promise;
@@ -179,9 +183,10 @@
     try { return await promise; } catch (e) { return null; }
   }
   function initFxWorker() {
+    if (fxWorker.worker) return;
     if (typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined') return;
     try {
-      const worker = new Worker('fx-worker.js?v=18');
+      const worker = new Worker('fx-worker.js?v=19');
       fxWorker.worker = worker;
       worker.onmessage = event => {
         const msg = event.data || {};
@@ -192,6 +197,11 @@
         }
         if (msg.type === 'frame') {
           fxWorker.busy = false;
+          const startedAt = fxWorker.starts.get(msg.seq);
+          fxWorker.starts.delete(msg.seq);
+          diag.sampleWorker(
+            startedAt ? performance.now() - startedAt : null,
+            typeof msg.renderMs === 'number' ? msg.renderMs : null);
           const pending = fxWorker.pending.get(msg.seq);
           if (msg.awaitable && pending) {
             fxWorker.pending.delete(msg.seq);
@@ -208,12 +218,17 @@
         }
         if (msg.type === 'error') {
           fxWorker.busy = false;
+          const startedAt = fxWorker.starts.get(msg.seq);
+          fxWorker.starts.delete(msg.seq);
+          diag.sampleWorker(startedAt ? performance.now() - startedAt : null, null);
+          diag.renderError('fx-worker: ' + msg.error);
           const pending = fxWorker.pending.get(msg.seq);
           if (pending) { fxWorker.pending.delete(msg.seq); pending.reject(new Error(msg.error)); }
           console.warn('fx-worker:', msg.error);
         }
       };
       worker.onerror = e => {
+        diag.renderError('fx-worker упал, эффект рисуется в главном потоке');
         console.warn('fx-worker недоступен, эффект рисуется в главном потоке', e);
         fxWorker.ready = false;
         fxWorker.busy = false;
@@ -221,6 +236,7 @@
         fxWorker.pending.clear();
       };
     } catch (e) {
+      diag.renderError('fx-worker не запустился: ' + errText(e));
       console.warn('fx-worker не запустился, эффект рисуется в главном потоке', e);
     }
   }
@@ -233,6 +249,356 @@
     toast._t = setTimeout(() => { el.hidden = true; }, ms || 3400);
   }
   function fmt(n) { return (Math.round(n * 10) / 10).toFixed(1); }
+
+  /* ---------- логирование экспорта и рендера ----------
+     Экспорт: отдельный лог на каждый ролик (сервер пишет в logs/, если
+     сервер есть; браузерный движок без сервера — лог в интерфейсе с
+     копированием, честно без файла на сервере).
+     Рендер: сессионный лог предпросмотра — время кадра, fps, адаптивное
+     разрешение и ступени деградации/восстановления, время воркера
+     эффекта, пропуски кадров, ошибки. Сводка каждые 5 секунд, события
+     адаптива/ошибок сразу. На сервер уходит пачками, там ротация. */
+  function logStamp(d) {
+    const x = d || new Date();
+    const p = n => String(n).padStart(2, '0');
+    return `${x.getFullYear()}-${p(x.getMonth() + 1)}-${p(x.getDate())} ` +
+      `${p(x.getHours())}:${p(x.getMinutes())}:${p(x.getSeconds())}`;
+  }
+  function statOf(samples) {
+    if (!samples.length) return null;
+    const sorted = [...samples].sort((a, b) => a - b);
+    const sum = samples.reduce((a, b) => a + b, 0);
+    return {
+      n: samples.length,
+      avg: sum / samples.length,
+      p95: sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))],
+      max: sorted[sorted.length - 1],
+    };
+  }
+  function fmtMs(v) { return v === null || v === undefined || !isFinite(v) ? '?' : v.toFixed(1); }
+  const diag = {
+    session: (() => {
+      const d = new Date(); const p = n => String(n).padStart(2, '0');
+      return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-` +
+        Math.random().toString(16).slice(2, 8);
+    })(),
+    lines: [], unsent: [], serverLogUrl: '', lastExportLog: null,
+    workerSkipped: 0, schedulerSkipped: 0, droppedPreview: 0, renderErrors: 0,
+    errorCounts: new Map(),
+    win: null,
+    resetWindow() {
+      this.win = {
+        since: performance.now(), frames: 0, drawSum: 0, drawMax: 0,
+        intervalSum: 0, targetMs: 0, schedulerSkipped: 0, dropped: 0,
+        workerN: 0, workerSum: 0, workerMax: 0, workerRenderSum: 0,
+        workerSkipped: 0, fxMainN: 0, fxMainSum: 0, fxMainMax: 0,
+      };
+    },
+    event(type, message) {
+      const line = `[${logStamp()}] ${type}: ${message}`;
+      this.lines.push(line);
+      if (this.lines.length > 1000) this.lines.splice(0, this.lines.length - 1000);
+      this.unsent.push(line);
+      if (this.unsent.length > 1000) this.unsent.splice(0, this.unsent.length - 1000);
+      if (currentExportLog && (type === 'render-error' || type === 'adaptive')) {
+        currentExportLog.lines.push(line);
+      }
+      return line;
+    },
+    renderError(message) {
+      this.renderErrors++;
+      const n = (this.errorCounts.get(message) || 0) + 1;
+      this.errorCounts.set(message, n);
+      if (n <= 5 || n % 100 === 0) {
+        this.event('render-error', message + (n > 1 ? ` (повтор ${n})` : ''));
+      }
+    },
+    sampleWorker(roundtripMs, renderMs) {
+      if (roundtripMs !== null && isFinite(roundtripMs)) {
+        this.win.workerN++;
+        this.win.workerSum += roundtripMs;
+        this.win.workerMax = Math.max(this.win.workerMax, roundtripMs);
+        if (renderMs !== null && isFinite(renderMs)) this.win.workerRenderSum += renderMs;
+        if (currentExportLog) currentExportLog.workerSamples.push(roundtripMs);
+        if (currentExportLog && renderMs !== null && isFinite(renderMs)) {
+          currentExportLog.workerRenderSamples.push(renderMs);
+        }
+      }
+    },
+    sampleFxMain(ms) {
+      this.win.fxMainN++;
+      this.win.fxMainSum += ms;
+      this.win.fxMainMax = Math.max(this.win.fxMainMax, ms);
+      if (currentExportLog) currentExportLog.fxMainSamples.push(ms);
+    },
+    samplePreview(intervalMs, targetMs, drawMs, idle) {
+      const w = this.win;
+      w.frames++;
+      w.drawSum += drawMs;
+      w.drawMax = Math.max(w.drawMax, drawMs);
+      w.intervalSum += intervalMs;
+      w.targetMs = targetMs;
+      if (!idle && intervalMs > targetMs * 1.5) {
+        const missed = Math.max(1, Math.round(intervalMs / targetMs) - 1);
+        w.dropped += missed;
+        this.droppedPreview += missed;
+      }
+      const elapsed = (performance.now() - w.since) / 1000;
+      if (elapsed >= 5 && w.frames > 0) {
+        const fps = w.frames / elapsed;
+        const targetFps = targetMs ? 1000 / targetMs : 0;
+        this.event('render',
+          `fps предпросмотра ${fps.toFixed(1)}/${targetFps.toFixed(0)}` +
+          ` · кадр avg ${fmtMs(w.drawSum / w.frames)} мс max ${fmtMs(w.drawMax)} мс` +
+          ` · интервал avg ${fmtMs(w.intervalSum / w.frames)} мс` +
+          ` · разрешение ${canvas.width}x${canvas.height}` +
+          ` · адаптив scale ${adaptive.state.scale.toFixed(2)} degrade ${adaptive.state.degrade}` +
+          ` · пропущено планировщиком ${w.schedulerSkipped}, выпало ${w.dropped}` +
+          (w.workerN
+            ? ` · воркер avg ${fmtMs(w.workerSum / w.workerN)} мс max ${fmtMs(w.workerMax)} мс` +
+              ` (рендер в воркере avg ${fmtMs(w.workerRenderSum / w.workerN)} мс, кадров ${w.workerN}, пропущено запросов ${w.workerSkipped})`
+            : ` · воркер кадров нет, пропущено запросов ${w.workerSkipped}`) +
+          (w.fxMainN
+            ? ` · эффект в главном потоке avg ${fmtMs(w.fxMainSum / w.fxMainN)} мс max ${fmtMs(w.fxMainMax)} мс`
+            : '') +
+          ` · эффект ${state.effectOn ? state.effect : 'выкл'} · качество ${state.previewQuality}` +
+          (idle ? ' · idle' : ''));
+        const keep = { schedulerSkipped: 0 };
+        this.resetWindow();
+        this.win.schedulerSkipped = keep.schedulerSkipped;
+      }
+    },
+    summaryObject() {
+      const w = this.win;
+      const elapsed = Math.max(0.001, (performance.now() - w.since) / 1000);
+      return {
+        renderSession: this.session,
+        previewFpsWindow: w.frames ? +(w.frames / elapsed).toFixed(1) : 0,
+        previewTargetFps: w.targetMs ? Math.round(1000 / w.targetMs) : 0,
+        previewFrameAvgMs: w.frames ? +(w.drawSum / w.frames).toFixed(2) : null,
+        previewFrameMaxMs: w.frames ? +w.drawMax.toFixed(2) : null,
+        previewResolution: `${canvas.width}x${canvas.height}`,
+        adaptiveScale: +adaptive.state.scale.toFixed(3),
+        adaptiveDegrade: adaptive.state.degrade,
+        schedulerSkippedTotal: this.schedulerSkipped,
+        droppedPreviewTotal: this.droppedPreview,
+        workerSkippedTotal: this.workerSkipped,
+        renderErrorsTotal: this.renderErrors,
+        effect: state.effectOn ? state.effect : 'off',
+        previewQuality: state.previewQuality,
+      };
+    },
+    renderText() {
+      return [
+        'Shorts Залипалки — лог рендера сессии ' + this.session,
+        'Сводка сейчас: ' + JSON.stringify(this.summaryObject()),
+        '',
+        ...this.lines,
+      ].join('\n');
+    },
+    async flushRenderLog() {
+      if (!this.unsent.length) return this.serverLogUrl;
+      if (!(await probeFfmpegServer())) return '';
+      const lines = this.unsent.splice(0, this.unsent.length);
+      try {
+        const r = await fetch('/api/render-log', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session: this.session, lines }),
+        });
+        const j = await r.json();
+        if (j && j.ok) { this.serverLogUrl = j.logUrl; return j.logUrl; }
+        throw new Error((j && j.error) || 'сервер не принял рендер-лог');
+      } catch (e) {
+        this.unsent.unshift(...lines);
+        return '';
+      }
+    },
+  };
+  diag.resetWindow();
+  let currentExportLog = null;
+  function createExportLog(q, selectedEngine) {
+    const log = {
+      startedAt: new Date(), startedMono: performance.now(),
+      sourceName: q ? q.name : '?', selectedEngine,
+      actualEngine: '', encoder: '', metrics: {}, lines: [],
+      frameSamples: [], workerSamples: [], workerRenderSamples: [], fxMainSamples: [],
+      serverLogUrl: '', serverLogFile: '', text: '', status: 'running',
+    };
+    currentExportLog = log;
+    diag.lastExportLog = log;
+    log.lines.push(`[${logStamp()}] export: старт, исходник ${log.sourceName}, выбран движок ${selectedEngine}`);
+    diag.event('export', `старт ${log.sourceName}, движок ${selectedEngine}`);
+    const btn = $('btnLastExportLog');
+    if (btn) btn.disabled = false;
+    return log;
+  }
+  function exportLogEvent(message) {
+    if (currentExportLog) currentExportLog.lines.push(`[${logStamp()}] export: ${message}`);
+    diag.event('export', message);
+  }
+  function setExportMetrics(obj) {
+    if (!currentExportLog) return;
+    Object.assign(currentExportLog.metrics, obj || {});
+    if (obj && obj.actualEngine) currentExportLog.actualEngine = obj.actualEngine;
+    if (obj && obj.encoder) currentExportLog.encoder = obj.encoder;
+  }
+  function sampleExportFrame(ms) {
+    if (currentExportLog && isFinite(ms)) currentExportLog.frameSamples.push(ms);
+  }
+  function exportRenderStatsObject() {
+    const log = currentExportLog;
+    const out = diag.summaryObject();
+    if (!log) return out;
+    const f = statOf(log.frameSamples);
+    const w = statOf(log.workerSamples);
+    const wr = statOf(log.workerRenderSamples);
+    const fm = statOf(log.fxMainSamples);
+    if (f) {
+      out.exportFrameCount = f.n;
+      out.exportFrameAvgMs = +f.avg.toFixed(2);
+      out.exportFrameP95Ms = +f.p95.toFixed(2);
+      out.exportFrameMaxMs = +f.max.toFixed(2);
+    }
+    if (w) {
+      out.workerRoundtripCount = w.n;
+      out.workerRoundtripAvgMs = +w.avg.toFixed(2);
+      out.workerRoundtripP95Ms = +w.p95.toFixed(2);
+      out.workerRoundtripMaxMs = +w.max.toFixed(2);
+    }
+    if (wr) {
+      out.workerRenderAvgMs = +wr.avg.toFixed(2);
+      out.workerRenderP95Ms = +wr.p95.toFixed(2);
+      out.workerRenderMaxMs = +wr.max.toFixed(2);
+    }
+    if (fm) {
+      out.fxMainCount = fm.n;
+      out.fxMainAvgMs = +fm.avg.toFixed(2);
+      out.fxMainMaxMs = +fm.max.toFixed(2);
+    }
+    return out;
+  }
+  function buildExportLogText(log, status, q, result) {
+    const elapsed = Math.max(0.001, (performance.now() - log.startedMono) / 1000);
+    const m = log.metrics;
+    const frameStat = statOf(log.frameSamples);
+    const workerStat = statOf(log.workerSamples);
+    const workerRenderStat = statOf(log.workerRenderSamples);
+    const fxMainStat = statOf(log.fxMainSamples);
+    const entry = result && typeof result === 'object' ? result : null;
+    const lines = [
+      'Shorts Залипалки — лог экспорта',
+      `Начало: ${logStamp(log.startedAt)}`,
+      `Конец: ${logStamp()}`,
+      `Статус: ${status}`,
+      `Исходный файл: ${log.sourceName}`,
+      `Результат: ${entry ? entry.filename : (m.filename || '—')}`,
+      `Движок выбран/фактический: ${log.selectedEngine} / ${log.actualEngine || m.actualEngine || '?'}`,
+      `Энкодер: ${log.encoder || m.encoder || '?'}`,
+      `Разрешение: ${m.width && m.height ? m.width + 'x' + m.height : '1080x1920'}`,
+      `FPS: ${m.fps || exportFps()}`,
+      `Битрейт задан: ${m.bitrate ? (m.bitrate / 1e6).toFixed(1) + ' Мбит/с' : (exportBitrate() / 1e6).toFixed(1) + ' Мбит/с'}`,
+      `Профиль: ${m.profile || exportProfile()}`,
+      `Длительность ролика: ${m.durationSec ? m.durationSec.toFixed(3) + ' сек' : (entry && entry.durationSec ? entry.durationSec.toFixed(3) + ' сек' : '?')}`,
+      `Кадры ожидаемые/фактические: ${m.expectedFrames ?? '?'} / ${m.actualFrames ?? (entry ? 'см. файл' : '?')}`,
+      `Дубли декодера: ${m.duplicates ?? '?'}`,
+      `Повторы декодера: ${m.retries ?? '?'}`,
+      `Пропуски декодера: ${m.missing ?? '?'}`,
+      `Время экспорта: ${elapsed.toFixed(2)} сек`,
+      `Скорость экспорта: ${m.durationSec ? (m.durationSec / elapsed).toFixed(2) + 'x' : '?'}`,
+      `Размер файла: ${entry ? entry.size + ' байт (' + fmtSize(entry.size) + ')' : (m.size ? m.size + ' байт' : '?')}`,
+      '',
+      'Рендер экспорта:',
+      frameStat
+        ? `  кадр экспорта: n=${frameStat.n} avg ${fmtMs(frameStat.avg)} мс p95 ${fmtMs(frameStat.p95)} мс max ${fmtMs(frameStat.max)} мс`
+        : '  кадр экспорта: замеров нет',
+      workerStat
+        ? `  воркер эффекта roundtrip: n=${workerStat.n} avg ${fmtMs(workerStat.avg)} мс p95 ${fmtMs(workerStat.p95)} мс max ${fmtMs(workerStat.max)} мс`
+        : '  воркер эффекта: замеров нет (эффект выкл или главный поток)',
+      workerRenderStat
+        ? `  рендер внутри воркера: avg ${fmtMs(workerRenderStat.avg)} мс p95 ${fmtMs(workerRenderStat.p95)} мс max ${fmtMs(workerRenderStat.max)} мс`
+        : '',
+      fxMainStat
+        ? `  эффект в главном потоке: n=${fxMainStat.n} avg ${fmtMs(fxMainStat.avg)} мс max ${fmtMs(fxMainStat.max)} мс`
+        : '',
+      `  предпросмотр/адаптив: ${JSON.stringify(diag.summaryObject())}`,
+      '',
+      'Метрики движка: ' + JSON.stringify(m),
+      '',
+      'События:',
+      ...log.lines,
+    ].filter(x => x !== '');
+    if (q && q.error) lines.push('', 'Ошибка: ' + q.error, q.errorDetails || '');
+    lines.push('', 'Последние события рендера сессии:', ...diag.lines.slice(-80));
+    if (log.serverLogUrl) {
+      lines.push('', `Файл лога на сервере: logs/${log.serverLogFile || ''} (${log.serverLogUrl})`);
+    } else {
+      lines.push('', 'Файла лога на сервере нет: сервер недоступен или экспорт шёл браузерным движком без сервера. Этот текст можно скопировать кнопкой в интерфейсе.');
+    }
+    return lines.join('\n');
+  }
+  async function finalizeExportLog(log, q, result) {
+    if (!log || log.status !== 'running') return log;
+    const status = (q && q.error) || (result && result.status === 'error') ? 'error'
+      : (q && q.status === 'отменено') || result === false && exportCancel ? 'cancelled'
+      : result ? 'done' : 'error';
+    log.status = status;
+    // серверный ffmpeg-лог уже написан сервером; браузерный при живом
+    // сервере тоже кладём в logs/, без сервера честно оставляем в UI
+    if (!log.serverLogUrl && await probeFfmpegServer()) {
+      try {
+        const text = buildExportLogText(log, status, q, result);
+        const r = await fetch('/api/log/export', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sourceName: log.sourceName, engine: log.actualEngine || log.selectedEngine,
+            status, error: q ? q.error : '', text,
+          }),
+        });
+        const j = await r.json();
+        if (j && j.ok) { log.serverLogUrl = j.logUrl; log.serverLogFile = j.logFile; }
+      } catch (e) { /* лог останется в интерфейсе */ }
+    }
+    log.text = buildExportLogText(log, status, q, result);
+    if (q) q.lastLogRef = log;
+    if (result && typeof result === 'object') result.logRef = log;
+    diag.event('export', `финиш ${log.sourceName}: ${status}` +
+      (log.serverLogFile ? `, лог logs/${log.serverLogFile}` : ', лог только в интерфейсе'));
+    diag.flushRenderLog();
+    if (currentExportLog === log) currentExportLog = null;
+    return log;
+  }
+  function copyText(text, doneMsg) {
+    const done = () => toast(doneMsg || '📋 Скопировано');
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+    } else fallbackCopy(text, done);
+  }
+  function openLogViewer(title, text, url) {
+    const box = $('logViewer');
+    if (!box) { copyText(text, '📋 Лог скопирован'); return; }
+    $('logViewerTitle').textContent = title;
+    $('logViewerText').textContent = text || '';
+    const openBtn = $('btnLogViewerOpen');
+    openBtn.hidden = !url;
+    openBtn.onclick = () => window.open(url, '_blank');
+    $('btnLogViewerCopy').onclick = () => copyText(text || '', '📋 Лог скопирован');
+    $('btnLogViewerDownload').onclick = () => {
+      downloadBlob(new Blob([text || ''], { type: 'text/plain;charset=utf-8' }),
+        'shorts-log-' + diag.session + '.log');
+    };
+    box.hidden = false;
+  }
+  function makeLogButton(logRef, label) {
+    const btn = document.createElement('button');
+    btn.className = 'btn ghost';
+    btn.textContent = label || '🧾 Лог';
+    btn.onclick = () => {
+      if (!logRef) return;
+      if (logRef.serverLogUrl) window.open(logRef.serverLogUrl, '_blank');
+      else openLogViewer('Лог экспорта', logRef.text || buildExportLogText(logRef, logRef.status, null, null), '');
+    };
+    return btn;
+  }
 
   /* ---------- ошибки экспорта: причина не теряется ----------
      Раньше причина жила только во временном тосте, в очереди оставалось
@@ -294,6 +660,8 @@
     copy.textContent = '📋 Копировать детали ошибки';
     copy.onclick = () => copyErrorDetails(q);
     acts.appendChild(copy);
+    const logRef = q.lastLogRef || currentExportLog || diag.lastExportLog;
+    if (logRef) acts.appendChild(makeLogButton(logRef, '🧾 Лог экспорта'));
     box.append(close, h, fileline, details, acts);
     box.hidden = false;
   }
@@ -977,8 +1345,10 @@
         }
         requestFxFrame(zonePx, scale, fxTime, fxProgress, false);
       } else {
+        const fxT0 = performance.now();
         window.FX.draw(state.effect, ctx, 0, vidH, W, zonePx, fxTime,
           fxSettings(), fxProgress);
+        diag.sampleFxMain(performance.now() - fxT0);
       }
       ctx.restore();
       // разделительная линия
@@ -1153,16 +1523,14 @@
     drawn: 0, dropped: 0, emaFps: 0, track: null, canvas: null, lastCopy: 0,
   };
   function loop(ts) {
-    initFxWorker();
-  // Диагностика для проверок: состояние воркера/адаптива/планировщика
-  window.ShortsDebug = { state, fxWorker, adaptive, previewScheduler, exportBitrate, exportProfile };
-  requestAnimationFrame(loop);
+    requestAnimationFrame(loop);
     if (state.fastExporting || (state.exporting && !rtExport.active) || document.hidden) {
       // экспорт/скрытая вкладка не участвуют в замерах предпросмотра и не
       // копят долг планировщика: после возврата расписание начнётся заново
       lastRenderTs = 0;
       previewScheduler.reset();
       adaptive.resetWindows();
+      diag.resetWindow();
       return;
     }
     const q = PREVIEW_QUALITY[state.previewQuality];
@@ -1182,7 +1550,9 @@
       const dt = 1 / rtExport.fps;
       stepMutations(dt);
       fxTime += dt * state.speed * mutateSpeedFactor;
-      drawFrame(true);
+      const rtT0 = performance.now();
+      try { drawFrame(true); } catch (e) { diag.renderError('realtime drawFrame: ' + errText(e)); }
+      sampleExportFrame(performance.now() - rtT0);
       rtExport.drawn++;
       if (rtExport.track && rtExport.track.requestFrame) {
         try { rtExport.track.requestFrame(); } catch (e) {}
@@ -1196,7 +1566,11 @@
     }
     const idle = !state.playing && !state.effectOn;
     const targetMs = idle ? 200 : 1000 / q.fps;
-    if (!previewScheduler.shouldRender(ts, targetMs)) return;
+    if (!previewScheduler.shouldRender(ts, targetMs)) {
+      diag.schedulerSkipped++;
+      diag.win.schedulerSkipped++;
+      return;
+    }
     const intervalMs = lastRenderTs ? ts - lastRenderTs : targetMs;
     const dt = Math.min(0.1, Math.max(0, intervalMs / 1000));
     lastRenderTs = ts;
@@ -1204,18 +1578,29 @@
     fxTime += dt * state.speed * mutateSpeedFactor;
     checkVideoLoop();
     const drawT0 = performance.now();
-    drawFrame(false);
+    try { drawFrame(false); } catch (e) { diag.renderError('preview drawFrame: ' + errText(e)); }
     const drawMs = performance.now() - drawT0;
     // Адаптив: только активное воспроизведение/эффект. Пауза без эффекта
     // (idle) качество не трогает вообще — раньше именно она уводила
     // предпросмотр в мыло навсегда.
+    const adaptBefore = { scale: adaptive.state.scale, degrade: adaptive.state.degrade };
     if (adaptive.update({
       active: !idle,
       intervalMs,
       targetMs,
       drawMs,
       dtSec: dt,
-    })) applyPreviewSize();
+    })) {
+      applyPreviewSize();
+      const down = adaptive.state.scale < adaptBefore.scale ||
+        adaptive.state.degrade > adaptBefore.degrade;
+      diag.event('adaptive',
+        `${down ? 'деградация' : 'восстановление'}: scale ${adaptBefore.scale.toFixed(2)}→${adaptive.state.scale.toFixed(2)}` +
+        ` degrade ${adaptBefore.degrade}→${adaptive.state.degrade}` +
+        ` разрешение ${canvas.width}x${canvas.height}` +
+        ` кадр ${fmtMs(drawMs)} мс интервал ${fmtMs(intervalMs)}/${fmtMs(targetMs)} мс`);
+    }
+    diag.samplePreview(intervalMs, targetMs, drawMs, idle);
     if (duration() && ts - lastDomSync > 250) {
       lastDomSync = ts;
       if (document.activeElement !== $('seek')) $('seek').value = video.currentTime;
@@ -1507,6 +1892,7 @@
         note.textContent = 'Файл уже лежит в папке, в памяти браузера его больше нет.';
         acts.appendChild(note);
       }
+      if (e.logRef) acts.appendChild(makeLogButton(e.logRef, '🧾 Лог'));
       d.append(title, meta, acts);
       wrap.appendChild(d);
     });
@@ -1578,6 +1964,7 @@
           acts.appendChild(again);
         }
       }
+      if (e.logRef) acts.appendChild(makeLogButton(e.logRef, '🧾 Лог экспорта'));
       box.appendChild(acts);
     } else {
       const ul = document.createElement('ul');
@@ -1593,6 +1980,7 @@
           ? 'НЕ сохранено: ' + e.error + ' · ' + fmtSize(e.size)
           : entryMetaText(e);
         li.append(fn, meta);
+        if (e.logRef) li.appendChild(makeLogButton(e.logRef, '🧾 Лог'));
         ul.appendChild(li);
       });
       box.appendChild(ul);
@@ -1684,6 +2072,7 @@
       status: 'saving',
       error: '',
       savedAt: new Date(),
+      logRef: currentExportLog,
     };
     if (saveState.dirHandle && folderApiSupported()) {
       try {
@@ -1791,6 +2180,9 @@
       return false;
     }
     const fps = exportFps();
+    setExportMetrics({ actualEngine: 'realtime (MediaRecorder)', fps,
+      bitrate: exportBitrate(), profile: exportProfile(), mime });
+    exportLogEvent(`realtime: mime ${mime}, fps ${fps}`);
     state.exporting = true; updateExportButtons();
     const savedFx = resetEffectForExport();
     // Realtime выбран пользователем вручную — но и тут качество сами не
@@ -1934,6 +2326,10 @@
       showExportError(q);
       return false;
     }
+    setExportMetrics({ width: expW, height: expH, durationSec: total,
+      expectedFrames: Math.round(total * fps), actualFrames: rtExport.drawn,
+      droppedFrames: rtExport.dropped, renderFps: rtExport.emaFps ? +rtExport.emaFps.toFixed(1) : null,
+      size: blob.size, encoder: mime });
     const entry = await saveExportBlob(blob, q.name, ext, total);
     const expectFrames = Math.round(total * fps);
     const dropPct = expectFrames ? Math.round(rtExport.dropped / expectFrames * 100) : 0;
@@ -2013,6 +2409,12 @@
       const j = await r.json();
       ffmpegHealth = j && j.ok ? j : false;
     } catch (e) { ffmpegHealth = false; }
+    const logsHint = $('logsHint');
+    if (logsHint) {
+      logsHint.textContent = ffmpegHealth && ffmpegHealth.logsDir
+        ? `Сервер пишет логи в папку: ${ffmpegHealth.logsDir}. Отдельный файл на каждый экспорт, общий журнал export.log, рендер-лог сессии и общий render.log. Ротация: журналы по 1 МБ, отдельных экспортов хранится 50, рендер-сессий 20.`
+        : 'Локальный сервер не найден: лог экспорта и рендера живёт в интерфейсе, его можно посмотреть и скопировать кнопками ниже. Для файлов в папке logs/ запусти: python3 server.py';
+    }
     updateEngineHint();
     return !!ffmpegHealth;
   }
@@ -2455,7 +2857,10 @@
     if (!MB) { lastFastError = 'библиотека mediabunny недоступна'; return bail(null); }
     const fps = +$('expFps').value || 30;
     const bitrate = exportBitrate();
+    setExportMetrics({ actualEngine: 'fast (WebCodecs)', fps, bitrate,
+      profile: exportProfile(), width: W, height: H });
     const hardwareAcceleration = await pickHardwareAcceleration(MB, bitrate);
+    setExportMetrics({ encoder: 'H.264 WebCodecs ' + hardwareAcceleration });
     const canAvc = await MB.canEncodeVideo('avc', {
       width: W, height: H, bitrate, hardwareAcceleration, latencyMode: 'realtime',
     });
@@ -2476,6 +2881,7 @@
     const totalDur = trimEnd - trimStart;
     if (!(totalDur > 0.05)) { lastFastError = 'слишком короткий отрезок для экспорта'; return bail('error'); }
     const totalFrames = Math.max(1, Math.round(totalDur * fps));
+    setExportMetrics({ durationSec: totalDur, expectedFrames: totalFrames });
     const timestamps = [];
     for (let i = 0; i < totalFrames; i++) timestamps.push(trimStart + i / fps);
     q.status = 'быстрый экспорт…'; renderQueue();
@@ -2555,6 +2961,7 @@
         ? scheduler.yield() : new Promise(r => setTimeout(r, 0));
       for (let i = 0; i < totalFrames; i++) {
         if (exportCancel) break;
+        const frameT0 = performance.now();
         curFrameT = i / fps;
         const fr = source.prefetch ? await nextFrPromise : await source.next(i);
         if (source.prefetch && i + 1 < totalFrames) nextFrPromise = startNext(i + 1);
@@ -2585,6 +2992,7 @@
         const addPromise = videoSource.add(curFrameT, 1 / fps);
         addPromise.catch(() => {});
         pendingAdds.push(addPromise);
+        sampleExportFrame(performance.now() - frameT0);
         if (pendingAdds.length >= 2) await pendingAdds.shift();
         // не держим главный поток: каждые ~32 мс отдаём управление,
         // иначе окно помечается «не отвечает» на длинном экспорте
@@ -2645,6 +3053,13 @@
       if (badDur !== null) throw new Error(
         `файл с битой длительностью: ${badDur.toFixed(1)} сек вместо ${totalDur.toFixed(1)}`);
       const took = (performance.now() - t0) / 1000;
+      setExportMetrics({ actualFrames: totalFrames, size: blob.size,
+        sourceKind: source.kind,
+        duplicates: source.stats ? source.stats.duplicates : null,
+        retries: source.stats ? source.stats.retries : null,
+        missing: source.stats ? source.stats.missing : null,
+        maxTimestampError: source.stats ? source.stats.maxTimestampError : null });
+      exportLogEvent(`fast: кадров ${totalFrames}, декодер дублей ${source.stats ? source.stats.duplicates : '?'}, повторов ${source.stats ? source.stats.retries : '?'}`);
       const entry = await saveExportBlob(blob, q.name, 'mp4', totalDur);
       q.status = entry.status === 'error' ? '⚠ не сохранено'
         : 'готово ✓ MP4 ⚡' + (source.stats && (source.stats.duplicates || source.stats.retries)
@@ -2723,7 +3138,11 @@
     });
     let j = null;
     try { j = await r.json(); } catch (e) {}
-    if (!r.ok || !j || !j.ok) throw new Error((j && j.error) || ('сервер ответил ' + r.status));
+    if (!r.ok || !j || !j.ok) {
+      const err = new Error((j && j.error) || ('сервер ответил ' + r.status));
+      if (j && j.logUrl) { err.logUrl = j.logUrl; err.logFile = j.logFile; }
+      throw err;
+    }
     return j;
   }
   // Raw BGRA вместо JPEG: Chrome не умеет VideoFrame.copyTo в I420 из
@@ -2790,7 +3209,10 @@
     ws.onmessage = event => {
       try {
         const msg = JSON.parse(event.data);
-        if (msg.error) failure = new Error(msg.error);
+        if (msg.error) {
+          failure = new Error(msg.error);
+          if (msg.logUrl) { failure.logUrl = msg.logUrl; failure.logFile = msg.logFile; }
+        }
         else if (typeof msg.frames === 'number') acked = msg.frames;
       } catch (e) {}
       wake();
@@ -2855,6 +3277,7 @@
     const fps = exportFps();
     const bitrate = exportBitrate();
     const profile = exportProfile();
+    setExportMetrics({ actualEngine: 'ffmpeg', fps, bitrate, profile, width: W, height: H });
     if (index !== state.current) {
       loadVideo(index);
       await new Promise(res => {
@@ -2870,6 +3293,7 @@
       return bail(false);
     }
     const totalFrames = Math.max(1, Math.round(totalDur * fps));
+    setExportMetrics({ durationSec: totalDur, expectedFrames: totalFrames });
     const timestamps = [];
     for (let i = 0; i < totalFrames; i++) timestamps.push(trimStart + i / fps);
     q.status = 'ffmpeg-экспорт…'; renderQueue();
@@ -2893,13 +3317,28 @@
         frameFormat: rawFrames || 'jpeg', width: W, height: H,
         wantSourceAudio: $('expAudio').checked,
         filename: makeExportFilename(q.name, 'mp4'),
+        sourceName: q.name, engine: 'ffmpeg',
+        renderStats: exportRenderStatsObject(),
       }, true);
       sessionId = start.id;
+      if (currentExportLog && start.logUrl) {
+        currentExportLog.serverLogUrl = start.logUrl;
+        currentExportLog.serverLogFile = start.logFile;
+      }
+      setExportMetrics({ encoder: start.encoder, frameFormat: rawFrames || 'jpeg' });
+      exportLogEvent(`ffmpeg: сессия ${sessionId}, энкодер ${start.encoder}, кадры ${rawFrames || 'jpeg'}, лог ${start.logFile || '?'}`);
       $('exportText').textContent = '🎞 Загружаю исходник на локальный сервер…';
       const ext = (q.name.match(/\.[^.]+$/) || ['.mp4'])[0];
       await fetch('/api/export/' + sessionId + '/source', {
         method: 'POST', headers: { 'X-Filename': 'source' + ext }, body: q.file,
-      }).then(async r => { const j = await r.json(); if (!j.ok) throw new Error(j.error); });
+      }).then(async r => {
+        const j = await r.json();
+        if (!j.ok) {
+          const err = new Error(j.error);
+          if (j.logUrl) { err.logUrl = j.logUrl; err.logFile = j.logFile; }
+          throw err;
+        }
+      });
       await ffApi('/api/export/' + sessionId + '/begin', null, true);
       if (rawFrames) frameStream = startFrameStream(sessionId);
 
@@ -2931,6 +3370,7 @@
       let sendPromise = Promise.resolve();
       for (let i = 0; i < totalFrames; i++) {
         if (exportCancel) break;
+        const frameT0 = performance.now();
         curFrameT = i / fps;
         const fr = source.prefetch ? await nextFrPromise : await source.next(i);
         if (source.prefetch && i + 1 < totalFrames) {
@@ -2969,6 +3409,7 @@
           sendPromise = ffApi('/api/export/' + sessionId + '/frame', blob, false);
           sendPromise.catch(() => {});
         }
+        sampleExportFrame(performance.now() - frameT0);
         if (performance.now() - lastYield > 32) {
           lastYield = performance.now();
           await yieldMain();
@@ -2989,7 +3430,14 @@
       fxSoundSink = null;
       if (exportCancel) {
         if (frameStream) frameStream.abort();
-        await ffApi('/api/export/' + sessionId + '/cancel', null, true).catch(() => {});
+        const cancelled = await ffApi('/api/export/' + sessionId + '/cancel', {
+          sourceStats: source.stats || null, renderStats: exportRenderStatsObject(),
+          clientLog: currentExportLog ? currentExportLog.lines.slice(-120) : [],
+        }, true).catch(() => null);
+        if (cancelled && currentExportLog && cancelled.logUrl) {
+          currentExportLog.serverLogUrl = cancelled.logUrl;
+          currentExportLog.serverLogFile = cancelled.logFile;
+        }
         q.status = 'отменено'; renderQueue();
         toast('Экспорт отменён');
         return false;
@@ -3002,10 +3450,24 @@
         const fxBuf = await renderExportAudio(MB, q, null, trimStart, totalDur, fxEvents, { fxOnly: true });
         if (fxBuf) await ffApi('/api/export/' + sessionId + '/fxaudio', audioBufferToWav(fxBuf), false);
       }
+      exportLogEvent('рендер экспорта: ' + JSON.stringify(exportRenderStatsObject()));
       $('exportText').textContent = '🎞 ffmpeg собирает MP4 и подмешивает звук…';
-      const fin = await ffApi('/api/export/' + sessionId + '/finish',
-        { sourceStats: source.stats || null }, true);
+      const fin = await ffApi('/api/export/' + sessionId + '/finish', {
+        sourceStats: source.stats || null, renderStats: exportRenderStatsObject(),
+        clientLog: currentExportLog ? currentExportLog.lines.slice(-120) : [],
+      }, true);
       sessionId = null;
+      if (currentExportLog && fin.logUrl) {
+        currentExportLog.serverLogUrl = fin.logUrl;
+        currentExportLog.serverLogFile = fin.logFile;
+      }
+      setExportMetrics({ actualFrames: fin.frames, size: fin.size,
+        encoder: fin.encoder, filename: fin.file,
+        duplicates: source.stats ? source.stats.duplicates : null,
+        retries: source.stats ? source.stats.retries : null,
+        missing: source.stats ? source.stats.missing : null,
+        maxTimestampError: source.stats ? source.stats.maxTimestampError : null });
+      exportLogEvent(`ffmpeg: файл собран ${fin.file}, кадров ${fin.frames}, размер ${fin.size}, лог ${fin.logFile || '?'}`);
       const blob = await (await fetch(fin.download)).blob();
       const entry = await saveExportBlob(blob, q.name, 'mp4', totalDur);
       q.status = entry.status === 'error' ? '⚠ не сохранено'
@@ -3022,7 +3484,22 @@
     } catch (e) {
       console.error('ffmpeg-экспорт:', e);
       if (frameStream) frameStream.abort();
-      if (sessionId) ffApi('/api/export/' + sessionId + '/cancel', null, true).catch(() => {});
+      if (currentExportLog && e && e.logUrl) {
+        currentExportLog.serverLogUrl = e.logUrl;
+        currentExportLog.serverLogFile = e.logFile;
+      }
+      if (sessionId) {
+        const cancelled = await ffApi('/api/export/' + sessionId + '/cancel', {
+          error: errText(e),
+          sourceStats: source && source.stats ? source.stats : null,
+          renderStats: exportRenderStatsObject(),
+          clientLog: currentExportLog ? currentExportLog.lines.slice(-120) : [],
+        }, true).catch(() => null);
+        if (cancelled && currentExportLog && cancelled.logUrl) {
+          currentExportLog.serverLogUrl = cancelled.logUrl;
+          currentExportLog.serverLogFile = cancelled.logFile;
+        }
+      }
       setQueueError(q, 'ffmpeg-движок: ' + errText(e), e && e.stack ? String(e.stack).slice(0, 600) : '');
       showExportError(q, '⚠ ffmpeg-экспорт не удался');
       return false;
@@ -3051,36 +3528,68 @@
     if (!inBatch) await ensureSaveReady();
     const engine = $('expEngine').value;
     const q = state.queue[index];
-    // Realtime — только явный выбор пользователя. Авто/ffmpeg/fast сами
-    // в realtime не уходят ни при медленности, ни при ошибке: качество
-    // и кадры не жертвуем ради скорости.
-    if (engine === 'realtime') return exportOneRealtime(index);
-    if (engine === 'ffmpeg' || engine === 'auto') {
-      clearQueueError(q);
-      const ff = await exportOneFfmpeg(index);
-      if (ff !== null) return ff;
-      if (engine === 'ffmpeg') {
-        setQueueError(q, 'локальный сервер не найден',
-          'Запусти сайт одной командой: python3 server.py, затем открой http://localhost:8000. ' +
-          'Realtime сам не включаю: если нужен именно он, выбери «Обычный» вручную.');
-        showExportError(q, '⚠ ffmpeg-экспорт недоступен');
-        return false;
+    if (!q) return false;
+    const log = createExportLog(q, engine);
+    let result = false;
+    try {
+      // Realtime — только явный выбор пользователя. Авто/ffmpeg/fast сами
+      // в realtime не уходят ни при медленности, ни при ошибке: качество
+      // и кадры не жертвуем ради скорости.
+      if (engine === 'realtime') {
+        result = await exportOneRealtime(index);
+      } else if (engine === 'ffmpeg' || engine === 'auto') {
+        clearQueueError(q);
+        const ff = await exportOneFfmpeg(index);
+        if (ff !== null) {
+          result = ff;
+        } else if (engine === 'ffmpeg') {
+          setExportMetrics({ actualEngine: 'ffmpeg (сервер не найден)' });
+          setQueueError(q, 'локальный сервер не найден',
+            'Запусти сайт одной командой: python3 server.py, затем открой http://localhost:8000. ' +
+            'Realtime сам не включаю: если нужен именно он, выбери «Обычный» вручную.');
+          showExportError(q, '⚠ ffmpeg-экспорт недоступен');
+          result = false;
+        } else {
+          exportLogEvent('локальный сервер не найден, авто уходит в WebCodecs');
+          toast('⚠ Локальный сервер не найден, экспортирую офлайн через WebCodecs без потери кадров. ' +
+            'Для ffmpeg запусти: python3 server.py', 9000);
+          clearQueueError(q);
+          const ok = await exportOneFast(index, { auto: true });
+          if (ok !== null && ok !== 'error') {
+            result = ok;
+          } else {
+            const reason = lastFastError || 'нет WebCodecs';
+            setQueueError(q, 'офлайн-экспорт недоступен: ' + reason,
+              'Realtime сам не включаю, чтобы не терять кадры и качество. ' +
+              'Запусти python3 server.py для ffmpeg или выбери «Обычный» движок вручную.');
+            showExportError(q, '⚠ Экспорт не удался');
+            result = false;
+          }
+        }
+      } else if (engine === 'fast') {
+        clearQueueError(q);
+        const ok = await exportOneFast(index, { auto: false });
+        if (ok !== null && ok !== 'error') {
+          result = ok;
+        } else {
+          const reason = lastFastError || 'нет WebCodecs';
+          setQueueError(q, 'офлайн-экспорт недоступен: ' + reason,
+            'Realtime сам не включаю, чтобы не терять кадры и качество. ' +
+            'Запусти python3 server.py для ffmpeg или выбери «Обычный» движок вручную.');
+          showExportError(q, '⚠ Экспорт не удался');
+          result = false;
+        }
       }
-      toast('⚠ Локальный сервер не найден, экспортирую офлайн через WebCodecs без потери кадров. ' +
-        'Для ffmpeg запусти: python3 server.py', 9000);
+    } catch (e) {
+      setQueueError(q, 'экспорт упал: ' + errText(e), e && e.stack ? String(e.stack).slice(0, 600) : '');
+      showExportError(q);
+      result = false;
     }
-    if (engine === 'fast' || engine === 'auto') {
-      clearQueueError(q);
-      const ok = await exportOneFast(index, { auto: engine === 'auto' });
-      if (ok !== null && ok !== 'error') return ok;
-      const reason = lastFastError || 'нет WebCodecs';
-      setQueueError(q, 'офлайн-экспорт недоступен: ' + reason,
-        'Realtime сам не включаю, чтобы не терять кадры и качество. ' +
-        'Запусти python3 server.py для ffmpeg или выбери «Обычный» движок вручную.');
-      showExportError(q, '⚠ Экспорт не удался');
-      return false;
-    }
-    return false;
+    await finalizeExportLog(log, q, result);
+    renderExportHistory();
+    if (!inBatch && result && typeof result === 'object') showSaveResult([result]);
+    else if (!inBatch && q.error) showExportError(q);
+    return result;
   }
 
   /* ---------- пресеты ---------- */
@@ -3255,6 +3764,36 @@
     $('btnCancelExport').onclick = () => { exportCancel = true; };
     $('btnPickFolder').onclick = () => pickSaveFolder();
     $('btnClearFolder').onclick = () => clearSaveFolder();
+    if ($('btnRenderLog')) $('btnRenderLog').onclick = async () => {
+      const url = await diag.flushRenderLog();
+      if (url) window.open(url, '_blank');
+      else openLogViewer('Лог рендера сессии', diag.renderText(), '');
+    };
+    if ($('btnCopyRenderLog')) $('btnCopyRenderLog').onclick = () =>
+      copyText(diag.renderText(), '📋 Лог рендера скопирован');
+    if ($('btnLastExportLog')) $('btnLastExportLog').onclick = () => {
+      const logRef = diag.lastExportLog;
+      if (!logRef) { toast('Экспортов ещё не было'); return; }
+      if (logRef.serverLogUrl) window.open(logRef.serverLogUrl, '_blank');
+      else openLogViewer('Лог экспорта', logRef.text ||
+        buildExportLogText(logRef, logRef.status, null, null), '');
+    };
+    if ($('btnLogViewerClose')) $('btnLogViewerClose').onclick = () => { $('logViewer').hidden = true; };
+    window.addEventListener('error', e => {
+      diag.renderError('window error: ' + (e.message || e.type || 'unknown'));
+    });
+    window.addEventListener('unhandledrejection', e => {
+      diag.renderError('unhandled rejection: ' + errText(e.reason));
+    });
+    setInterval(() => { diag.flushRenderLog(); }, 15000);
+    window.addEventListener('beforeunload', () => {
+      if (!diag.unsent.length || !ffmpegHealth) return;
+      try {
+        navigator.sendBeacon('/api/render-log', new Blob(
+          [JSON.stringify({ session: diag.session, lines: diag.unsent })],
+          { type: 'application/json' }));
+      } catch (e) {}
+    });
 
     $('btnSavePreset').onclick = () => {
       const name = $('presetName').value.trim() || ('Пресет ' + new Date().toLocaleTimeString('ru-RU'));
@@ -3301,6 +3840,6 @@
   });
   initFxWorker();
   // Диагностика для проверок: состояние воркера/адаптива/планировщика
-  window.ShortsDebug = { state, fxWorker, adaptive, previewScheduler, exportBitrate, exportProfile };
+  window.ShortsDebug = { state, fxWorker, adaptive, previewScheduler, exportBitrate, exportProfile, diag };
   requestAnimationFrame(loop);
 })();

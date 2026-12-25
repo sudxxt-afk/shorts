@@ -27,6 +27,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from datetime import datetime
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,6 +36,11 @@ from urllib.parse import quote, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent
 EXPORTS = ROOT / "exports"
+LOGS = ROOT / "logs"
+LOG_LOCK = threading.Lock()
+LOG_JOURNAL_MAX = 1024 * 1024  # ротация журналов: 1 МБ x 3 файла
+LOG_KEEP_EXPORTS = 50          # отдельных логов экспорта
+LOG_KEEP_RENDER = 20           # сессионных рендер-логов
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("PORT", "8000"))
 
@@ -156,6 +163,92 @@ def unique_path(directory, filename):
     return p
 
 
+def _now():
+    return datetime.now().astimezone()
+
+
+def _stamp(dt=None):
+    return (dt or _now()).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + " " + (dt or _now()).strftime("%z")
+
+
+def _file_stamp(dt=None):
+    return (dt or _now()).strftime("%Y%m%d-%H%M%S")
+
+
+def _safe_log_part(value, fallback="video", limit=48):
+    text = Path(str(value or "")).stem or fallback
+    text = re.sub(r"[^0-9A-Za-zА-Яа-яЁё._-]+", "-", text).strip("-._")
+    return (text or fallback)[:limit]
+
+
+def rotate_journal(path):
+    """Журнал не растёт бесконечно: 1 МБ, затем .1/.2/.3, старше удаляем."""
+    try:
+        if not path.exists() or path.stat().st_size < LOG_JOURNAL_MAX:
+            return
+        for i in (2, 1):
+            src = Path(str(path) + f".{i}")
+            dst = Path(str(path) + f".{i + 1}")
+            if src.exists():
+                src.replace(dst)
+        path.replace(Path(str(path) + ".1"))
+    except OSError:
+        pass
+
+
+def prune_logs(pattern, keep):
+    try:
+        files = sorted(LOGS.glob(pattern), key=lambda x: x.stat().st_mtime, reverse=True)
+        for old in files[keep:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def append_journal(name, line):
+    try:
+        LOGS.mkdir(exist_ok=True)
+        path = LOGS / name
+        with LOG_LOCK:
+            rotate_journal(path)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line.rstrip() + "\n")
+    except OSError:
+        pass
+
+
+def log_url(path):
+    return "/logs/" + quote(path.name) if path else None
+
+
+def write_standalone_export_log(payload):
+    """Лог браузерного движка, присланный клиентом (сервер доступен, но
+    экспорт шёл не через ffmpeg), и ошибок старта сессии."""
+    LOGS.mkdir(exist_ok=True)
+    source = _safe_log_part(payload.get("sourceName") or payload.get("filename"))
+    path = unique_path(LOGS, f"export-{_file_stamp()}-{source}-{uuid.uuid4().hex[:8]}.log")
+    text = str(payload.get("text") or "")[:512 * 1024]
+    if not text.strip():
+        text = "\n".join([
+            "Shorts Залипалки — лог экспорта",
+            f"Время: {_stamp()}",
+            f"Исходный файл: {payload.get('sourceName') or '?'}",
+            f"Движок: {payload.get('engine') or '?'}",
+            f"Статус: {payload.get('status') or '?'}",
+            f"Ошибка: {payload.get('error') or '—'}",
+        ])
+    path.write_text(text.rstrip() + "\n", encoding="utf-8")
+    status = str(payload.get("status") or "done")
+    append_journal("export.log",
+                   f"[{_stamp()}] {status} engine={payload.get('engine') or '?'} "
+                   f"source={payload.get('sourceName') or '?'} log={path.name}")
+    prune_logs("export-*.log", LOG_KEEP_EXPORTS)
+    return {"logFile": path.name, "logUrl": log_url(path), "logsDir": str(LOGS)}
+
+
 def probe_has_audio(path):
     ffprobe = shutil.which("ffprobe")
     if not ffprobe or not path:
@@ -198,6 +291,134 @@ class Session:
         self.encoder = probe_encoder()
         self.lock = threading.Lock()
         self.done = False
+        # --- лог экспорта: отдельный файл на экспорт + общий журнал ---
+        self.source_name = str(cfg.get("sourceName") or cfg.get("filename") or "?")
+        self.engine = str(cfg.get("engine") or "ffmpeg")
+        self.started_at = _now()
+        self.started_mono = time.monotonic()
+        self.render_stats = cfg.get("renderStats") or {}
+        self.client_log = []
+        self.log_error = ""
+        self.log_finalized = False
+        LOGS.mkdir(exist_ok=True)
+        self.log_path = unique_path(
+            LOGS,
+            f"export-{_file_stamp(self.started_at)}-{_safe_log_part(self.source_name)}-{self.id[:8]}.log")
+        self._write_log_header()
+
+    def _write_log_header(self):
+        lines = [
+            "Shorts Залипалки — лог экспорта",
+            f"Начало: {_stamp(self.started_at)}",
+            f"Сессия: {self.id}",
+            f"Исходный файл: {self.source_name}",
+            f"Результат: {self.filename}",
+            f"Движок: {self.engine}",
+            f"Энкодер: {self.encoder or 'нет ffmpeg'}",
+            f"Разрешение: {self.width}x{self.height}",
+            f"FPS: {self.fps}",
+            f"Битрейт задан: {self.bitrate} бит/с ({self.bitrate / 1e6:.1f} Мбит/с)",
+            f"Профиль: {self.profile}" + (f" (CRF/QP {self.crf})" if self.crf else ""),
+            f"Формат кадров от браузера: {self.frame_format}",
+            f"Длительность ролика: {self.duration:.3f} сек",
+            f"Кадры ожидаемые: {self.total_frames}",
+            f"Тримминг, начало: {self.trim_start:.3f} сек",
+            f"Звук исходника: {'да' if self.want_source_audio else 'нет'}",
+            "",
+            "События:",
+        ]
+        try:
+            self.log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+        self.log_event("сессия экспорта создана")
+
+    def log_event(self, message):
+        try:
+            with LOG_LOCK:
+                with open(self.log_path, "a", encoding="utf-8") as f:
+                    f.write(f"[{_stamp()}] {message}\n")
+        except OSError:
+            pass
+
+    def log_info(self):
+        return {"logFile": self.log_path.name, "logUrl": log_url(self.log_path),
+                "logsDir": str(LOGS)}
+
+    def finalize_log(self, status, error="", info=None):
+        """Итог в отдельный лог + одна строка в общий журнал export.log.
+        Идемпотентно: повторный cancel после ошибки лог не дублирует."""
+        if self.log_finalized:
+            return self.log_info()
+        self.log_finalized = True
+        elapsed = max(0.001, time.monotonic() - self.started_mono)
+        stats = self.source_stats or {}
+        render = self.render_stats or {}
+        size = None
+        if info and info.get("size"):
+            size = info["size"]
+        elif self.output_path and self.output_path.exists():
+            try:
+                size = self.output_path.stat().st_size
+            except OSError:
+                size = None
+        actual_frames = info.get("frames") if info else None
+        lines = [
+            "",
+            "Итог:",
+            f"Статус: {status}",
+            f"Конец: {_stamp()}",
+            f"Время экспорта: {elapsed:.2f} сек",
+            f"Скорость экспорта: {self.duration / elapsed:.2f}x "
+            f"({self.frames_written / elapsed:.1f} кадров/сек)",
+            f"Кадры ожидаемые/получено сервером/в файле: "
+            f"{self.total_frames}/{self.frames_written}/"
+            f"{actual_frames if actual_frames is not None else '?'}",
+            f"Длительность файла: "
+            f"{info['duration']:.3f} сек" if info and info.get("duration") is not None
+            else "Длительность файла: ?",
+            f"Размер файла: {size} байт" + (f" ({size / 1048576:.2f} МБ)" if size else ""),
+            f"Битрейт файла: "
+            f"{info['bit_rate'] / 1e6:.2f} Мбит/с" if info and info.get("bit_rate")
+            else "Битрейт файла: ?",
+            f"Дубли декодера: {stats.get('duplicates', '?')}",
+            f"Повторы декодера: {stats.get('retries', '?')}",
+            f"Пропуски декодера: {stats.get('missing', '?')}",
+            f"Макс. ошибка таймстампа декодера: {stats.get('maxTimestampError', '?')} сек",
+        ]
+        if render:
+            lines.append("")
+            lines.append("Рендер (клиент):")
+            for key in sorted(render):
+                lines.append(f"  {key}: {render[key]}")
+        if self.client_log:
+            lines.append("")
+            lines.append("Лог клиента:")
+            lines.extend("  " + str(x)[:500] for x in self.client_log[-300:])
+        if error or self.log_error:
+            lines.append("")
+            lines.append(f"Ошибка: {error or self.log_error}")
+        tail = self.log_tail()
+        if tail:
+            lines.append("")
+            lines.append("Хвост лога ffmpeg:")
+            lines.extend("  " + x for x in tail.splitlines()[-30:])
+        try:
+            with LOG_LOCK:
+                with open(self.log_path, "a", encoding="utf-8") as f:
+                    f.write("\n".join(lines) + "\n")
+        except OSError:
+            pass
+        append_journal(
+            "export.log",
+            f"[{_stamp()}] {status} engine={self.engine} encoder={self.encoder or '-'} "
+            f"source={self.source_name} file={self.filename} fps={self.fps} "
+            f"frames={self.frames_written}/{self.total_frames} "
+            f"duration={self.duration:.2f}s elapsed={elapsed:.2f}s "
+            f"size={size if size is not None else '-'} log={self.log_path.name}"
+            + (f" error={error or self.log_error}" if (error or self.log_error) else ""))
+        prune_logs("export-*.log", LOG_KEEP_EXPORTS)
+        return self.log_info()
 
     def log_tail(self, limit=1500):
         try:
@@ -260,6 +481,7 @@ class Session:
         log = open(self.tmp / "ffmpeg.log", "wb")
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                      stdout=subprocess.DEVNULL, stderr=log)
+        self.log_event(f"ffmpeg запущен: энкодер {self.encoder}, кадров ждём {self.total_frames}")
 
     def mux_audio(self):
         ff = ffmpeg_path()
@@ -297,6 +519,7 @@ class Session:
                 "-avoid_negative_ts", "make_zero",
                 "-movflags", "+faststart",
                 str(self.output_path)]
+        self.log_event("подмешиваю звук (AAC)")
         with open(self.tmp / "ffmpeg-mux.log", "wb") as log:
             r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=log, timeout=600)
         if r.returncode != 0:
@@ -338,6 +561,7 @@ class Session:
             self.mux_audio()
         if rc != 0 or not self.output_path.exists() or self.output_path.stat().st_size == 0:
             tail = self.log_tail()
+            self.finalize_log("error", error="ffmpeg не собрал файл. " + tail)
             self.cleanup()
             raise RuntimeError("ffmpeg не собрал файл. " + tail)
         # не отдаём битое: кадров в файле должно быть ровно столько, сколько
@@ -359,6 +583,9 @@ class Session:
                 f"{self.bitrate / 1e6:.0f}")
         if problems:
             tail = self.log_tail()
+            self.finalize_log("error", info=info, error=(
+                "готовый файл битый: " + "; ".join(problems) +
+                f" (энкодер {self.encoder}). " + tail))
             try:
                 self.output_path.unlink(missing_ok=True)
             except OSError:
@@ -367,6 +594,8 @@ class Session:
             raise RuntimeError(
                 "готовый файл битый: " + "; ".join(problems) +
                 f" (энкодер {self.encoder}). " + tail)
+        self.done = True
+        log_info = self.finalize_log("done", info=info)
         result = {
             "ok": True,
             "file": self.output_path.name,
@@ -380,13 +609,18 @@ class Session:
             "frameFormat": self.frame_format,
             "sourceStats": self.source_stats,
             "download": "/exports/" + quote(self.output_path.name),
+            **log_info,
         }
-        self.done = True
         self.cleanup(keep_output=True)
         return result
 
-    def cancel(self):
+    def cancel(self, error=""):
         self.cancelled = True
+        if error:
+            self.log_error = error
+        if not self.done:
+            self.finalize_log("error" if (error or self.log_error) else "cancelled",
+                              error=error or self.log_error)
         if self.proc and self.proc.poll() is None:
             try:
                 self.proc.kill()
@@ -412,6 +646,7 @@ MIME = {
     ".png": "image/png", ".jpg": "image/jpeg", ".svg": "image/svg+xml",
     ".mp4": "video/mp4", ".webm": "video/webm",
     ".md": "text/markdown; charset=utf-8",
+    ".log": "text/plain; charset=utf-8",
 }
 
 
@@ -526,8 +761,11 @@ class Handler(BaseHTTPRequestHandler):
                         self._ws_send(1, json.dumps(
                             {"ok": True, "frames": sess.frames_written}))
         except Exception as e:
+            sess.log_error = str(e)
+            sess.log_event("ошибка потока кадров: " + str(e))
             try:
-                self._ws_send(1, json.dumps({"ok": False, "error": str(e)}))
+                self._ws_send(1, json.dumps(
+                    {"ok": False, "error": str(e), **sess.log_info()}))
             except Exception:
                 pass
 
@@ -549,6 +787,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ffmpeg": bool(ffmpeg_path()),
                 "encoder": enc or None,
                 "exportsDir": str(EXPORTS),
+                "logsDir": str(LOGS),
             })
             return
         m = re.match(r"^/api/export/([0-9a-f]{32})/frames-ws$", path)
@@ -558,6 +797,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": "сессия экспорта не найдена"}, 404)
                 return
             self.handle_frames_ws(sess)
+            return
+        if path.startswith("/logs/"):
+            name = Path(path).name
+            target = LOGS / name
+            if not re.fullmatch(r"[0-9A-Za-zА-Яа-яЁё._-]+\.log(\.[123])?", name) \
+                    or not target.is_file():
+                self.send_json({"ok": False, "error": "лог не найден"}, 404)
+                return
+            self.send_file(target)
             return
         if path == "/":
             path = "/index.html"
@@ -574,7 +822,7 @@ class Handler(BaseHTTPRequestHandler):
         if ROOT not in target.parents and target != ROOT:
             self.send_json({"ok": False, "error": "запрещено"}, 403)
             return
-        if not target.is_file() or ".git" in target.parts:
+        if not target.is_file() or ".git" in target.parts or "logs" in target.parts:
             self.send_json({"ok": False, "error": "не найдено"}, 404)
             return
         self.send_file(target)
@@ -582,8 +830,10 @@ class Handler(BaseHTTPRequestHandler):
     def send_file(self, target, download=False):
         size = target.stat().st_size
         self.send_response(200)
-        self.send_header("Content-Type", MIME.get(target.suffix.lower(),
-                                                  "application/octet-stream"))
+        ctype = MIME.get(target.suffix.lower(), "application/octet-stream")
+        if ".log" in target.name:
+            ctype = "text/plain; charset=utf-8"
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(size))
         self.send_header("Cache-Control", "no-store")
         if download:
@@ -596,18 +846,51 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- POST ----------
     def do_POST(self):
         path = unquote(urlparse(self.path).path)
+        sess = None
         try:
+            if path == "/api/log/export":
+                payload = json.loads(self.read_body(1024 * 1024) or b"{}")
+                info = write_standalone_export_log(payload if isinstance(payload, dict) else {})
+                self.send_json({"ok": True, **info})
+                return
+            if path == "/api/render-log":
+                payload = json.loads(self.read_body(1024 * 1024) or b"{}")
+                if not isinstance(payload, dict):
+                    payload = {}
+                session = re.sub(r"[^0-9A-Za-z_-]", "", str(payload.get("session") or ""))[:64] \
+                    or uuid.uuid4().hex[:12]
+                lines = payload.get("lines") or []
+                if not isinstance(lines, list):
+                    lines = [str(lines)]
+                lines = [str(x)[:1000] for x in lines[:1000]]
+                LOGS.mkdir(exist_ok=True)
+                target = LOGS / f"render-{session}.log"
+                with LOG_LOCK:
+                    rotate_journal(target)
+                    with open(target, "a", encoding="utf-8") as f:
+                        for line in lines:
+                            f.write(line.rstrip() + "\n")
+                for line in lines:
+                    append_journal("render.log", f"[{session}] {line}")
+                prune_logs("render-2*.log", LOG_KEEP_RENDER)
+                prune_logs("render-*.log", LOG_KEEP_RENDER + 1)  # + общий render.log
+                self.send_json({"ok": True, "logFile": target.name,
+                                "logUrl": log_url(target), "logsDir": str(LOGS)})
+                return
             if path == "/api/export/start":
                 cfg = json.loads(self.read_body(1024 * 1024) or b"{}")
                 sess = Session(cfg)
                 if not sess.encoder:
+                    info = sess.finalize_log(
+                        "error", error="ffmpeg не найден. Установи ffmpeg и перезапусти сервер.")
                     sess.cleanup()
-                    self.send_json({"ok": False,
+                    self.send_json({"ok": False, **info,
                                     "error": "ffmpeg не найден. Установи ffmpeg и перезапусти сервер."}, 500)
                     return
                 with SESSIONS_LOCK:
                     SESSIONS[sess.id] = sess
-                self.send_json({"ok": True, "id": sess.id, "encoder": sess.encoder})
+                self.send_json({"ok": True, "id": sess.id, "encoder": sess.encoder,
+                                **sess.log_info()})
                 return
 
             m = re.match(r"^/api/export/([0-9a-f]{32})/(source|fxaudio|begin|frame|finish|cancel)$", path)
@@ -627,11 +910,13 @@ class Handler(BaseHTTPRequestHandler):
                     if ext not in (".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"):
                         ext = ".mp4"
                     sess.source_path = sess.tmp / ("source" + ext)
-                    self.stream_body_to_file(sess.source_path)
+                    got = self.stream_body_to_file(sess.source_path)
+                    sess.log_event(f"исходник получен сервером: {got} байт")
                     self.send_json({"ok": True})
                 elif action == "fxaudio":
                     sess.fx_path = sess.tmp / "fx.wav"
-                    self.stream_body_to_file(sess.fx_path, limit=512 * 1024 * 1024)
+                    got = self.stream_body_to_file(sess.fx_path, limit=512 * 1024 * 1024)
+                    sess.log_event(f"звук залипалки получен: {got} байт WAV")
                     self.send_json({"ok": True})
                 elif action == "begin":
                     self.read_body(1024 * 1024)
@@ -645,24 +930,49 @@ class Handler(BaseHTTPRequestHandler):
                     raw = self.read_body(1024 * 1024)
                     try:
                         payload = json.loads(raw or b"{}")
-                        if isinstance(payload, dict) and payload.get("sourceStats"):
-                            sess.source_stats = payload["sourceStats"]
+                        if isinstance(payload, dict):
+                            if payload.get("sourceStats"):
+                                sess.source_stats = payload["sourceStats"]
+                            if isinstance(payload.get("renderStats"), dict):
+                                sess.render_stats = payload["renderStats"]
+                            if isinstance(payload.get("clientLog"), list):
+                                sess.client_log = payload["clientLog"]
                     except Exception:
                         pass
                     result = sess.finish()
                     self.drop_session(sess.id)
                     self.send_json(result)
                 elif action == "cancel":
-                    self.read_body(1024 * 1024)
-                    sess.cancel()
+                    raw = self.read_body(1024 * 1024)
+                    payload = {}
+                    try:
+                        payload = json.loads(raw or b"{}") or {}
+                    except Exception:
+                        payload = {}
+                    if isinstance(payload, dict):
+                        if payload.get("sourceStats"):
+                            sess.source_stats = payload["sourceStats"]
+                        if isinstance(payload.get("renderStats"), dict):
+                            sess.render_stats = payload["renderStats"]
+                        if isinstance(payload.get("clientLog"), list):
+                            sess.client_log = payload["clientLog"]
+                    sess.cancel(error=str(payload.get("error") or "") if isinstance(payload, dict) else "")
+                    info = sess.log_info()
                     self.drop_session(sess.id)
-                    self.send_json({"ok": True})
+                    self.send_json({"ok": True, **info})
         except Exception as e:
-            self.send_json({"ok": False, "error": str(e)}, 500)
+            info = {}
+            if sess is not None:
+                try:
+                    info = sess.finalize_log("error", error=str(e))
+                except Exception:
+                    info = sess.log_info()
+            self.send_json({"ok": False, "error": str(e), **info}, 500)
 
 
 def main():
     EXPORTS.mkdir(exist_ok=True)
+    LOGS.mkdir(exist_ok=True)
     enc = probe_encoder()
     if not ffmpeg_path():
         print("⚠ ffmpeg не найден: сайт откроется, но ffmpeg-экспорт недоступен.")
@@ -673,6 +983,7 @@ def main():
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"🎬 Shorts Залипалки: http://localhost:{PORT}")
     print(f"   Готовые ролики сервера: {EXPORTS}")
+    print(f"   Логи экспорта и рендера: {LOGS}")
     print("   Остановка: Ctrl+C")
     try:
         server.serve_forever()

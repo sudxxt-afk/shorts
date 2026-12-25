@@ -10,7 +10,7 @@ self.document = {
     return new OffscreenCanvas(1, 1);
   },
 };
-importScripts('effects.js?v=18');
+importScripts('effects.js?v=19');
 
 let canvas = null;
 let ctx = null;
@@ -46,6 +46,7 @@ self.onmessage = event => {
     }
     ctx.setTransform(scale, 0, 0, scale, 0, 0);
     sounds = [];
+    const renderT0 = performance.now();
     self.FX.draw(msg.effect, ctx, 0, 0, msg.w, msg.h, msg.t, msg.settings, msg.progress);
     // ImageData + transferable buffer, а не ImageBitmap: в headless
     // Chrome bitmap на каждый кадр утекал гигабайтами (растер-кэш),
@@ -55,6 +56,7 @@ self.onmessage = event => {
     self.postMessage({
       type: 'frame', seq: msg.seq, awaitable: !!msg.awaitable,
       key: msg.key, buffer, width: pw, height: ph, sounds,
+      renderMs: performance.now() - renderT0,
     }, [buffer]);
   } catch (e) {
     self.postMessage({

@@ -215,3 +215,10 @@ input[type=range]{width:100%;accent-color:var(--accent);height:26px;cursor:point
 .export-overlay-text{font-size:13px;color:var(--muted);max-width:90%;overflow-wrap:anywhere}
 .export-overlay-track{width:min(320px,85%);height:10px;background:#0d1226;border-radius:5px;overflow:hidden}
 #exportOverlayFill{height:100%;width:0%;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .2s}
+
+/* просмотрщик логов экспорта/рендера */
+.log-viewer{position:fixed;inset:0;z-index:80;background:rgba(3,6,16,.72);display:flex;align-items:center;justify-content:center;padding:18px}
+.log-viewer-card{width:min(860px,100%);max-height:88vh;display:flex;flex-direction:column;background:linear-gradient(180deg,#1d2748,#121a33);border:1px solid var(--border);border-radius:18px;padding:18px;box-shadow:0 24px 70px rgba(0,0,0,.65)}
+.log-viewer-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+.log-viewer-head h3{margin:0;font-size:20px}
+#logViewerText{flex:1;overflow:auto;background:#070a16;border:1px solid var(--border);border-radius:12px;padding:14px;font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#dbe4ff;white-space:pre-wrap;word-break:break-word;margin:0 0 14px}
