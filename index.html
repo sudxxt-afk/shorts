@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Shorts Залипалки — редактор</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
-<link rel="stylesheet" href="style.css?v=6">
+<link rel="stylesheet" href="style.css?v=7">
 </head>
 <body>
 <header class="topbar">
@@ -172,7 +172,14 @@
     <div class="tabpage" id="tab-export">
       <section class="card">
         <h2>Экспорт из браузера</h2>
-        <label class="fld"><span>Формат</span>
+        <label class="fld"><span>Движок экспорта</span>
+          <select id="expEngine">
+            <option value="fast" selected>⚡ Быстрый (WebCodecs, MP4)</option>
+            <option value="realtime">Обычный (реальное время)</option>
+          </select>
+        </label>
+        <p class="hint" id="engineHint"></p>
+        <label class="fld"><span>Формат (для обычного движка)</span>
           <select id="expFormat">
             <option value="auto">Авто (MP4, если браузер умеет)</option>
             <option value="mp4">MP4</option>
@@ -194,7 +201,7 @@
         <label class="check"><input type="checkbox" id="expAudio" checked> Со звуком исходного видео</label>
         <button class="btn primary wide" id="btnExport2" disabled>⬇ Экспортировать текущий ролик</button>
         <button class="btn wide" id="btnExportAll" disabled>📦 Экспортировать всю очередь</button>
-        <p class="hint">Экспорт идёт в реальном времени: ролик на 40 секунд пишется 40 секунд. Не сворачивай вкладку.</p>
+        <p class="hint">Быстрый движок рендерит покадрово и обычно в разы быстрее реального времени. Обычный пишет в реальном времени: ролик на 40 секунд пишется 40 секунд, вкладку не сворачивать.</p>
       </section>
       <section class="card">
         <h2>Пресеты настроек</h2>
@@ -212,7 +219,7 @@
 <video id="srcVideo" playsinline crossorigin="anonymous" hidden></video>
 <div id="toast" class="toast" hidden></div>
 
-<script src="effects.js?v=6"></script>
-<script src="app.js?v=6"></script>
+<script src="effects.js?v=7"></script>
+<script src="app.js?v=7"></script>
 </body>
 </html>

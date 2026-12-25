@@ -1745,5 +1745,9 @@
       fx.draw(ctx, x, y, w, h, t, s, progress);
       ctx.restore();
     },
+    // сброс состояния всех эффектов: офлайн-экспорт стартует детерминированно с нуля
+    reset() {
+      for (const id in states) delete states[id];
+    },
   };
 })();
