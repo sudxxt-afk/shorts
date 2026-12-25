@@ -766,6 +766,482 @@
     requestAnimationFrame(loop);
   }
 
+  /* ---------- понятное сохранение экспорта ----------
+     Папка через File System Access API (Chrome/Edge, localhost/https):
+     handle запоминается в IndexedDB, экспорт пишет файл прямо в папку.
+     Если папки нет или API недоступно — обычный download, и честно
+     пишем, что файл ушёл в папку загрузок браузера. Результат каждого
+     экспорта — крупная плашка, которая сама не исчезает, плюс список
+     последних экспортов во вкладке «Экспорт». */
+  const saveState = {
+    dirHandle: null,       // FileSystemDirectoryHandle или null
+    permission: 'none',    // none | granted | prompt | denied | unsupported
+    history: [],           // последние экспорты, новые сверху
+    usedNames: new Set(),  // имена за сессию, чтобы download не конфликтовал
+    batch: null,           // массив результатов пакетного экспорта
+  };
+  let exportSeq = 1;
+
+  function folderApiSupported() {
+    return window.isSecureContext && typeof window.showDirectoryPicker === 'function';
+  }
+  function fmtSize(bytes) {
+    if (!isFinite(bytes)) return '?';
+    if (bytes < 1024) return bytes + ' Б';
+    if (bytes < 1048576) return (bytes / 1024).toFixed(0) + ' КБ';
+    return (bytes / 1048576).toFixed(1).replace('.', ',') + ' МБ';
+  }
+  function fmtClock(d) {
+    return d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+  function sanitizeNamePart(s, maxLen) {
+    const clean = String(s || '')
+      .replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ')
+      .replace(/\s+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^[.\-]+|[.\-]+$/g, '');
+    return (clean || 'video').slice(0, maxLen || 70);
+  }
+  function effectNameForFile() {
+    if (!state.effectOn) return 'без-залипалки';
+    const fx = window.FX && window.FX.list.find(f => f.id === state.effect);
+    return fx ? fx.name : state.effect;
+  }
+  // имя: исходное + эффект + дата-время, например
+  // бабушка-Побег-из-колец-2026-12-25-153042.mp4
+  function makeExportFilename(sourceName, ext, when) {
+    const base = sanitizeNamePart(String(sourceName || 'video').replace(/\.[^.]+$/, ''), 60);
+    const fx = sanitizeNamePart(effectNameForFile(), 40);
+    const d = when || new Date();
+    const p = n => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+    return `${base}-${fx}-${stamp}.${ext}`;
+  }
+  function numberedName(filename, n) {
+    if (n <= 1) return filename;
+    const dot = filename.lastIndexOf('.');
+    return dot > 0 ? `${filename.slice(0, dot)} (${n})${filename.slice(dot)}` : `${filename} (${n})`;
+  }
+
+  /* IndexedDB: запоминаем handle папки между открытиями */
+  function idbOpen() {
+    return new Promise((res, rej) => {
+      const rq = indexedDB.open('shorts-save', 1);
+      rq.onupgradeneeded = () => { rq.result.createObjectStore('handles'); };
+      rq.onsuccess = () => res(rq.result);
+      rq.onerror = () => rej(rq.error);
+    });
+  }
+  async function idbSetHandle(handle) {
+    const db = await idbOpen();
+    return new Promise((res, rej) => {
+      const tx = db.transaction('handles', 'readwrite');
+      if (handle) tx.objectStore('handles').put(handle, 'exportDir');
+      else tx.objectStore('handles').delete('exportDir');
+      tx.oncomplete = () => { db.close(); res(); };
+      tx.onerror = () => { db.close(); rej(tx.error); };
+    });
+  }
+  async function idbGetHandle() {
+    const db = await idbOpen();
+    return new Promise((res, rej) => {
+      const rq = db.transaction('handles', 'readonly').objectStore('handles').get('exportDir');
+      rq.onsuccess = () => { db.close(); res(rq.result || null); };
+      rq.onerror = () => { db.close(); rej(rq.error); };
+    });
+  }
+
+  async function refreshFolderPermission(request) {
+    const h = saveState.dirHandle;
+    if (!h) { saveState.permission = folderApiSupported() ? 'none' : 'unsupported'; return saveState.permission; }
+    try {
+      let perm = await h.queryPermission({ mode: 'readwrite' });
+      if (perm === 'prompt' && request) perm = await h.requestPermission({ mode: 'readwrite' });
+      saveState.permission = perm;
+    } catch (e) {
+      saveState.permission = 'denied';
+    }
+    renderSaveFolder();
+    return saveState.permission;
+  }
+  function renderSaveFolder() {
+    const info = $('saveFolderInfo');
+    const btn = $('btnPickFolder');
+    const clear = $('btnClearFolder');
+    if (!info) return;
+    info.className = 'save-folder-info';
+    if (!folderApiSupported()) {
+      info.classList.add('warn');
+      info.textContent = '⚠ Этот браузер не умеет выбирать папку сохранения. Готовые файлы будут уходить в папку загрузок браузера. Для выбора папки открой сайт в Chrome или Edge через localhost.';
+      btn.disabled = true;
+      btn.textContent = '📁 Папка сохранения недоступна';
+      clear.hidden = true;
+      return;
+    }
+    btn.disabled = false;
+    if (!saveState.dirHandle) {
+      info.textContent = 'Папка не выбрана. Файлы будут уходить в папку загрузок браузера.';
+      btn.textContent = '📁 Папка сохранения';
+      clear.hidden = true;
+      return;
+    }
+    clear.hidden = false;
+    const name = saveState.dirHandle.name;
+    if (saveState.permission === 'granted') {
+      info.classList.add('ok');
+      info.textContent = `✅ Сохраняю в папку: ${name}`;
+      btn.textContent = '📁 Сменить папку';
+    } else if (saveState.permission === 'prompt') {
+      info.classList.add('warn');
+      info.textContent = `📁 Папка запомнена: ${name}. Браузер попросит подтвердить доступ при экспорте или нажми кнопку ниже.`;
+      btn.textContent = `🔓 Подтвердить доступ к «${name}»`;
+    } else {
+      info.classList.add('err');
+      info.textContent = `⚠ Нет доступа к папке: ${name}. Разрешение отозвано или папка недоступна. Выбери папку заново, иначе файлы уйдут в загрузки браузера.`;
+      btn.textContent = '📁 Выбрать папку заново';
+    }
+  }
+  async function pickSaveFolder() {
+    if (!folderApiSupported()) { renderSaveFolder(); return null; }
+    // если папка запомнена, но доступ надо подтвердить — сначала подтверждение
+    if (saveState.dirHandle && saveState.permission === 'prompt') {
+      const perm = await refreshFolderPermission(true);
+      if (perm === 'granted') {
+        toast('✅ Доступ к папке «' + saveState.dirHandle.name + '» подтверждён');
+        return saveState.dirHandle;
+      }
+    }
+    try {
+      const handle = await window.showDirectoryPicker({ id: 'shorts-export', mode: 'readwrite' });
+      saveState.dirHandle = handle;
+      await refreshFolderPermission(true);
+      try { await idbSetHandle(handle); } catch (e) { /* папка выбрана на эту сессию */ }
+      renderSaveFolder();
+      toast('✅ Готовые ролики будут сохраняться в папку «' + handle.name + '»');
+      return handle;
+    } catch (e) {
+      if (e && e.name === 'AbortError') return null; // пользователь отменил выбор
+      toast('⚠ Не удалось выбрать папку: ' + (e && e.message ? e.message : e));
+      return null;
+    }
+  }
+  async function clearSaveFolder() {
+    saveState.dirHandle = null;
+    saveState.permission = folderApiSupported() ? 'none' : 'unsupported';
+    try { await idbSetHandle(null); } catch (e) {}
+    renderSaveFolder();
+    toast('Папка сброшена. Файлы будут уходить в загрузки браузера');
+  }
+  async function restoreSaveFolder() {
+    if (!folderApiSupported()) { saveState.permission = 'unsupported'; renderSaveFolder(); return; }
+    try {
+      const handle = await idbGetHandle();
+      if (handle) {
+        saveState.dirHandle = handle;
+        await refreshFolderPermission(false);
+        return;
+      }
+    } catch (e) { /* IndexedDB недоступна, работаем без запоминания */ }
+    renderSaveFolder();
+  }
+  // вызывается по клику экспорта, пока браузер ещё разрешает запрос доступа
+  async function ensureSaveReady() {
+    if (!saveState.dirHandle) return;
+    if (saveState.permission !== 'granted') await refreshFolderPermission(true);
+  }
+
+  async function uniqueNameInFolder(dir, filename) {
+    for (let n = 1; n < 1000; n++) {
+      const candidate = numberedName(filename, n);
+      try {
+        await dir.getFileHandle(candidate, { create: false });
+        // файл существует — пробуем следующий номер
+      } catch (e) {
+        if (e && e.name === 'NotFoundError') return candidate;
+        throw e;
+      }
+    }
+    return numberedName(filename, Date.now() % 100000);
+  }
+  function uniqueNameForDownload(filename) {
+    let n = 1;
+    while (saveState.usedNames.has(numberedName(filename, n))) n++;
+    const name = numberedName(filename, n);
+    saveState.usedNames.add(name);
+    return name;
+  }
+  function downloadBlob(blob, filename) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  }
+
+  function addHistoryEntry(entry) {
+    saveState.history.unshift(entry);
+    // blob держим только у последних 8, чтобы не съесть память вкладки
+    saveState.history.forEach((e, i) => {
+      if (i >= 8 && e.blob) { e.blob = null; }
+    });
+    if (saveState.history.length > 30) saveState.history.length = 30;
+    renderExportHistory();
+  }
+  function entryMetaText(e) {
+    const bits = [fmtSize(e.size), 'папка: ' + e.folderLabel, fmtClock(e.savedAt)];
+    if (e.durationSec) bits.push('ролик ' + fmt(e.durationSec) + ' сек');
+    return bits.join(' · ');
+  }
+  function renderExportHistory() {
+    const wrap = $('exportHistory');
+    if (!wrap) return;
+    wrap.innerHTML = '';
+    if (!saveState.history.length) {
+      wrap.innerHTML = '<p class="hint">Пока ничего не экспортировалось. После экспорта здесь будут имя файла, размер, папка и время.</p>';
+      return;
+    }
+    saveState.history.forEach(e => {
+      const d = document.createElement('div');
+      d.className = 'export-item' + (e.status === 'error' ? ' err' : '');
+      const title = document.createElement('div');
+      title.className = 'fn';
+      title.textContent = (e.status === 'error' ? '⚠ ' : '✅ ') + e.filename;
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = e.status === 'error'
+        ? 'НЕ сохранено: ' + e.error + ' · ' + fmtSize(e.size) + ' · ' + fmtClock(e.savedAt)
+        : entryMetaText(e);
+      const acts = document.createElement('div');
+      acts.className = 'acts';
+      if (e.blob) {
+        const open = document.createElement('button');
+        open.className = 'btn ghost';
+        open.textContent = '▶ Открыть';
+        open.onclick = () => window.open(URL.createObjectURL(e.blob), '_blank');
+        const again = document.createElement('button');
+        again.className = 'btn ghost';
+        again.textContent = '⬇ Скачать снова';
+        again.onclick = () => downloadBlob(e.blob, e.filename);
+        acts.append(open, again);
+        if (e.status === 'error') {
+          const toFolder = document.createElement('button');
+          toFolder.className = 'btn primary';
+          toFolder.textContent = '📁 Выбрать папку и сохранить';
+          toFolder.onclick = async () => {
+            const dir = await pickSaveFolder();
+            if (dir) await retrySaveEntry(e);
+          };
+          acts.appendChild(toFolder);
+        }
+      } else {
+        const note = document.createElement('span');
+        note.className = 'meta';
+        note.textContent = 'Файл уже лежит в папке, в памяти браузера его больше нет.';
+        acts.appendChild(note);
+      }
+      d.append(title, meta, acts);
+      wrap.appendChild(d);
+    });
+  }
+
+  function showSaveResult(entries, opts) {
+    const box = $('saveResult');
+    if (!box || !entries.length) return;
+    const isError = entries.some(e => e.status === 'error');
+    const isBatch = entries.length > 1 || (opts && opts.batch);
+    box.className = 'save-result' + (isError ? ' err' : '');
+    box.innerHTML = '';
+    const close = document.createElement('button');
+    close.className = 'close';
+    close.textContent = '✕';
+    close.title = 'Закрыть';
+    close.onclick = () => { box.hidden = true; };
+    const h = document.createElement('h3');
+    h.textContent = isError
+      ? '⚠ Видео готово, но не сохранилось'
+      : isBatch ? `✅ Готово: сохранено файлов — ${entries.length}` : '✅ Видео сохранено';
+    box.append(close, h);
+    if (!isBatch) {
+      const e = entries[0];
+      const fileline = document.createElement('div');
+      fileline.className = 'fileline';
+      fileline.textContent = e.filename;
+      const details = document.createElement('div');
+      details.className = 'details';
+      if (e.status === 'error') {
+        details.innerHTML = 'Причина: <b></b><br>Файл не потерян, он ещё в памяти вкладки. Скачай его обычным способом или выбери папку заново.';
+        details.querySelector('b').textContent = e.error;
+      } else {
+        details.innerHTML =
+          'Куда: <b class="where"></b><br>' +
+          'Размер: <b>' + fmtSize(e.size) + '</b>' +
+          (e.durationSec ? ' · длительность ролика <b>' + fmt(e.durationSec) + ' сек</b>' : '') +
+          '<br>Время: <b>' + fmtClock(e.savedAt) + '</b>';
+        details.querySelector('.where').textContent =
+          e.where === 'folder' ? 'папка «' + e.folderLabel + '»' : 'папка загрузок браузера';
+      }
+      box.append(fileline, details);
+      const acts = document.createElement('div');
+      acts.className = 'acts';
+      if (e.blob) {
+        const open = document.createElement('button');
+        open.className = 'btn';
+        open.textContent = '▶ Открыть видео';
+        open.onclick = () => window.open(URL.createObjectURL(e.blob), '_blank');
+        acts.appendChild(open);
+        if (e.status === 'error') {
+          const dl = document.createElement('button');
+          dl.className = 'btn primary';
+          dl.textContent = '⬇ Скачать обычным способом';
+          dl.onclick = async () => { await saveEntryViaDownload(e); };
+          const pick = document.createElement('button');
+          pick.className = 'btn';
+          pick.textContent = '📁 Выбрать папку заново';
+          pick.onclick = async () => {
+            const dir = await pickSaveFolder();
+            if (dir) await retrySaveEntry(e);
+          };
+          acts.append(dl, pick);
+        } else {
+          const again = document.createElement('button');
+          again.className = 'btn ghost';
+          again.textContent = '⬇ Скачать ещё раз';
+          again.onclick = () => downloadBlob(e.blob, e.filename);
+          acts.appendChild(again);
+        }
+      }
+      box.appendChild(acts);
+    } else {
+      const ul = document.createElement('ul');
+      entries.forEach(e => {
+        const li = document.createElement('li');
+        const fn = document.createElement('div');
+        fn.className = 'fileline';
+        fn.style.margin = '0';
+        fn.textContent = (e.status === 'error' ? '⚠ ' : '✅ ') + e.filename;
+        const meta = document.createElement('div');
+        meta.className = 'details';
+        meta.textContent = e.status === 'error'
+          ? 'НЕ сохранено: ' + e.error + ' · ' + fmtSize(e.size)
+          : entryMetaText(e);
+        li.append(fn, meta);
+        ul.appendChild(li);
+      });
+      box.appendChild(ul);
+      const acts = document.createElement('div');
+      acts.className = 'acts';
+      const hist = document.createElement('button');
+      hist.className = 'btn';
+      hist.textContent = '📋 Список экспортов';
+      hist.onclick = () => {
+        document.querySelector('[data-tab="export"]').click();
+        $('exportHistory').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      };
+      acts.appendChild(hist);
+      if (isError) {
+        const pick = document.createElement('button');
+        pick.className = 'btn primary';
+        pick.textContent = '📁 Выбрать папку заново';
+        pick.onclick = () => pickSaveFolder();
+        acts.appendChild(pick);
+      }
+      box.appendChild(acts);
+    }
+    box.hidden = false;
+  }
+
+  async function writeEntryToFolder(entry) {
+    const dir = saveState.dirHandle;
+    const perm = await refreshFolderPermission(false);
+    if (perm !== 'granted') {
+      throw new Error('нет доступа к папке «' + dir.name + '», разрешение отозвано');
+    }
+    const filename = await uniqueNameInFolder(dir, entry.filename);
+    const fileHandle = await dir.getFileHandle(filename, { create: true });
+    const writable = await fileHandle.createWritable();
+    try {
+      await writable.write(entry.blob);
+      await writable.close();
+    } catch (e) {
+      try { await writable.abort(); } catch (e2) {}
+      throw e;
+    }
+    // проверяем, что файл реально лёг и размер совпал
+    const file = await fileHandle.getFile();
+    if (file.size !== entry.blob.size) {
+      throw new Error('файл в папке получился другого размера (' + fmtSize(file.size) + ' вместо ' + fmtSize(entry.blob.size) + ')');
+    }
+    entry.filename = filename;
+    entry.where = 'folder';
+    entry.folderLabel = dir.name;
+    entry.status = 'saved';
+    entry.error = '';
+    entry.savedAt = new Date();
+  }
+  async function saveEntryViaDownload(entry) {
+    entry.filename = uniqueNameForDownload(entry.filename);
+    downloadBlob(entry.blob, entry.filename);
+    entry.where = 'downloads';
+    entry.folderLabel = 'Загрузки браузера';
+    entry.status = 'saved';
+    entry.error = '';
+    entry.savedAt = new Date();
+    renderExportHistory();
+    showSaveResult([entry]);
+    return entry;
+  }
+  async function retrySaveEntry(entry) {
+    try {
+      await writeEntryToFolder(entry);
+    } catch (e) {
+      entry.status = 'error';
+      entry.error = e && e.message ? e.message : String(e);
+    }
+    renderExportHistory();
+    showSaveResult([entry]);
+    return entry;
+  }
+
+  // главная точка сохранения: папка, если выбрана и есть доступ,
+  // иначе честный download в загрузки браузера
+  async function saveExportBlob(blob, sourceName, ext, durationSec) {
+    const entry = {
+      id: exportSeq++,
+      filename: makeExportFilename(sourceName, ext),
+      size: blob.size,
+      blob,
+      durationSec: durationSec || 0,
+      where: '',
+      folderLabel: '',
+      status: 'saving',
+      error: '',
+      savedAt: new Date(),
+    };
+    if (saveState.dirHandle && folderApiSupported()) {
+      try {
+        await writeEntryToFolder(entry);
+      } catch (e) {
+        entry.status = 'error';
+        entry.error = e && e.message ? e.message : String(e);
+        entry.folderLabel = saveState.dirHandle.name;
+        renderSaveFolder();
+      }
+    } else {
+      entry.filename = uniqueNameForDownload(entry.filename);
+      downloadBlob(blob, entry.filename);
+      entry.where = 'downloads';
+      entry.folderLabel = 'Загрузки браузера';
+      entry.status = 'saved';
+      entry.savedAt = new Date();
+    }
+    addHistoryEntry(entry);
+    if (saveState.batch) saveState.batch.push(entry);
+    else showSaveResult([entry]);
+    return entry;
+  }
+
   /* ---------- экспорт ---------- */
   function pickMime() {
     const want = $('expFormat').value;
@@ -855,23 +1331,26 @@
 
     const ext = mime.includes('mp4') ? 'mp4' : 'webm';
     const blob = new Blob(chunks, { type: mime.split(';')[0] });
-    const base = q.name.replace(/\.[^.]+$/, '');
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `${base}-shorts.${ext}`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-    q.status = 'готово ✓ ' + ext.toUpperCase();
+    const entry = await saveExportBlob(blob, q.name, ext, total);
+    q.status = entry.status === 'error' ? '⚠ не сохранено' : 'готово ✓ ' + ext.toUpperCase();
     renderQueue();
-    toast(`Готово: ${base}-shorts.${ext} (${(blob.size / 1048576).toFixed(1)} МБ)`);
-    return true;
+    return entry;
   }
   async function exportAll() {
-    for (let i = 0; i < state.queue.length; i++) {
-      const ok = await exportOne(i);
-      if (!ok) break;
+    await ensureSaveReady();
+    saveState.batch = [];
+    let done = 0;
+    try {
+      for (let i = 0; i < state.queue.length; i++) {
+        const ok = await exportOne(i, true);
+        if (!ok) break;
+        done++;
+      }
+    } finally {
+      const entries = saveState.batch;
+      saveState.batch = null;
+      if (entries.length) showSaveResult(entries, { batch: true });
+      else if (!done) toast('Пакетный экспорт не дал файлов');
     }
   }
 
@@ -1343,19 +1822,14 @@
       await output.finalize();
       const buffer = output.target.buffer;
       const blob = new Blob([buffer], { type: 'video/mp4' });
-      const base = q.name.replace(/\.[^.]+$/, '');
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = `${base}-shorts.mp4`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
       const took = (performance.now() - t0) / 1000;
-      q.status = 'готово ✓ MP4 ⚡';
+      const entry = await saveExportBlob(blob, q.name, 'mp4', totalDur);
+      q.status = entry.status === 'error' ? '⚠ не сохранено' : 'готово ✓ MP4 ⚡';
       renderQueue();
-      toast(`Готово: ${base}-shorts.mp4 (${(blob.size / 1048576).toFixed(1)} МБ) за ${took.toFixed(1)} сек, в ${(totalDur / took).toFixed(1)}× быстрее реального времени`);
-      return true;
+      if (entry.status !== 'error') {
+        toast(`⚡ Экспорт за ${took.toFixed(1)} сек, в ${(totalDur / Math.max(took, 0.01)).toFixed(1)}× быстрее реального времени`);
+      }
+      return entry;
     } catch (e) {
       console.error('Быстрый экспорт:', e);
       if (output) await output.cancel().catch(() => {});
@@ -1379,7 +1853,8 @@
     }
   }
 
-  async function exportOne(index) {
+  async function exportOne(index, inBatch) {
+    if (!inBatch) await ensureSaveReady();
     if ($('expEngine').value === 'fast') {
       const ok = await exportOneFast(index);
       if (ok !== null) return ok;
@@ -1548,6 +2023,8 @@
     $('btnExport2').onclick = () => exportOne(state.current);
     $('btnExportAll').onclick = exportAll;
     $('btnCancelExport').onclick = () => { exportCancel = true; };
+    $('btnPickFolder').onclick = () => pickSaveFolder();
+    $('btnClearFolder').onclick = () => clearSaveFolder();
 
     $('btnSavePreset').onclick = () => {
       const name = $('presetName').value.trim() || ('Пресет ' + new Date().toLocaleTimeString('ru-RU'));
@@ -1581,5 +2058,8 @@
   updateFormatHint();
   updateEngineHint();
   updateExportButtons();
+  renderSaveFolder();
+  renderExportHistory();
+  restoreSaveFolder();
   requestAnimationFrame(loop);
 })();

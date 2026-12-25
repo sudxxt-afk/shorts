@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Shorts Залипалки — редактор</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
-<link rel="stylesheet" href="style.css?v=8">
+<link rel="stylesheet" href="style.css?v=9">
 </head>
 <body>
 <header class="topbar">
@@ -170,6 +170,15 @@
     </div>
 
     <div class="tabpage" id="tab-export">
+      <section class="card save-card">
+        <h2>📁 Куда сохранять готовые ролики</h2>
+        <div id="saveFolderInfo" class="save-folder-info">Папка не выбрана. Файлы будут уходить в папку загрузок браузера.</div>
+        <div class="row btns">
+          <button class="btn primary" id="btnPickFolder">📁 Папка сохранения</button>
+          <button class="btn ghost" id="btnClearFolder" hidden>Сбросить</button>
+        </div>
+        <p class="hint" id="saveFolderHint">Выбери папку один раз, сайт запомнит её и будет писать готовые MP4/WebM прямо туда, без загрузок браузера. Работает в Chrome/Edge на localhost или https.</p>
+      </section>
       <section class="card">
         <h2>Экспорт из браузера</h2>
         <label class="fld"><span>Движок экспорта</span>
@@ -204,6 +213,10 @@
         <p class="hint">Быстрый движок рендерит покадрово и обычно в разы быстрее реального времени. Обычный пишет в реальном времени: ролик на 40 секунд пишется 40 секунд, вкладку не сворачивать.</p>
       </section>
       <section class="card">
+        <h2>✅ Последние экспорты</h2>
+        <div id="exportHistory" class="export-history"><p class="hint">Пока ничего не экспортировалось. После экспорта здесь будут имя файла, размер, папка и время.</p></div>
+      </section>
+      <section class="card">
         <h2>Пресеты настроек</h2>
         <div class="row">
           <input type="text" id="presetName" placeholder="Название пресета">
@@ -217,9 +230,10 @@
 </main>
 
 <video id="srcVideo" playsinline crossorigin="anonymous" hidden></video>
+<div id="saveResult" class="save-result" hidden></div>
 <div id="toast" class="toast" hidden></div>
 
-<script src="effects.js?v=8"></script>
-<script src="app.js?v=8"></script>
+<script src="effects.js?v=9"></script>
+<script src="app.js?v=9"></script>
 </body>
 </html>

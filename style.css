@@ -158,3 +158,41 @@ input[type=range]{width:100%;accent-color:var(--accent);height:26px;cursor:point
   .phone{height:min(78vh,760px)}
   .stage{order:-1}
 }
+
+/* понятное сохранение экспорта */
+.save-card{border-color:rgba(34,211,238,.55)}
+.save-folder-info{
+  background:#0d1226;border:1px solid var(--border);border-radius:11px;
+  padding:12px 13px;font-size:14px;line-height:1.45;font-weight:650;word-break:break-word;
+}
+.save-folder-info.ok{border-color:rgba(74,222,128,.65);background:rgba(34,197,94,.09)}
+.save-folder-info.warn{border-color:rgba(250,204,21,.7);background:rgba(250,204,21,.08)}
+.save-folder-info.err{border-color:rgba(255,107,138,.8);background:rgba(255,59,122,.1)}
+.export-history{display:flex;flex-direction:column;gap:9px}
+.export-item{background:#0d1226;border:1px solid var(--border);border-radius:11px;padding:11px 12px}
+.export-item.err{border-color:rgba(255,107,138,.8)}
+.export-item .fn{font-weight:800;font-size:13.5px;line-height:1.35;word-break:break-all}
+.export-item .meta{color:var(--muted);font-size:12.5px;line-height:1.5;margin-top:4px;word-break:break-word}
+.export-item .acts{display:flex;gap:7px;flex-wrap:wrap;margin-top:9px}
+.export-item .acts .btn{padding:6px 10px;font-size:12.5px}
+.save-result{
+  position:fixed;right:22px;bottom:22px;z-index:60;width:min(520px,calc(100vw - 32px));
+  max-height:min(72vh,680px);overflow:auto;background:linear-gradient(180deg,#1d2748,#121a33);
+  border:2px solid rgba(74,222,128,.75);border-radius:18px;padding:18px;
+  box-shadow:0 24px 70px rgba(0,0,0,.65);color:#fff;
+}
+.save-result.err{border-color:rgba(255,107,138,.9)}
+.save-result h3{font-size:21px;line-height:1.25;margin:0 34px 10px 0}
+.save-result .close{
+  position:absolute;top:10px;right:12px;background:transparent;border:0;color:#cbd5ff;
+  font-size:24px;line-height:1;cursor:pointer;padding:4px;
+}
+.save-result .fileline{font-size:16px;font-weight:800;line-height:1.4;word-break:break-all;margin:8px 0}
+.save-result .details{color:#dbe4ff;font-size:14.5px;line-height:1.65;word-break:break-word}
+.save-result .details b{color:#fff}
+.save-result ul{list-style:none;margin:10px 0 2px;display:flex;flex-direction:column;gap:9px}
+.save-result li{background:rgba(13,18,38,.72);border:1px solid var(--border);border-radius:11px;padding:10px 12px}
+.save-result .acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+@media (max-width:640px){.save-result{right:12px;bottom:12px;padding:15px}.save-result h3{font-size:19px}}
+
+[hidden]{display:none!important}
