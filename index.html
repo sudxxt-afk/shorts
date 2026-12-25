@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Shorts Залипалки — редактор</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
-<link rel="stylesheet" href="style.css?v=14">
+<link rel="stylesheet" href="style.css?v=15">
 </head>
 <body>
 <header class="topbar">
@@ -188,16 +188,17 @@
         <p class="hint" id="saveFolderHint">Выбери папку один раз, сайт запомнит её и будет писать готовые MP4/WebM прямо туда, без загрузок браузера. Работает в Chrome/Edge на localhost или https.</p>
       </section>
       <section class="card">
-        <h2>Экспорт из браузера</h2>
+        <h2>Экспорт</h2>
         <label class="fld"><span>Движок экспорта</span>
           <select id="expEngine">
-            <option value="auto" selected>🤖 Авто (быстрый, если он реально быстрее)</option>
+            <option value="auto" selected>🤖 Авто (ffmpeg через локальный сервер, если запущен)</option>
+            <option value="ffmpeg">🎞 ffmpeg (стабильный, через локальный сервер)</option>
             <option value="fast">⚡ Быстрый (WebCodecs, MP4)</option>
             <option value="realtime">Обычный (реальное время)</option>
           </select>
         </label>
         <p class="hint" id="engineHint"></p>
-        <label class="fld"><span>Формат (для обычного движка)</span>
+        <label class="fld"><span>Формат (только для обычного движка)</span>
           <select id="expFormat">
             <option value="auto">Авто (MP4, если браузер умеет)</option>
             <option value="mp4">MP4</option>
@@ -233,7 +234,7 @@
         <label class="check"><input type="checkbox" id="expAudio" checked> Со звуком исходного видео</label>
         <button class="btn primary wide" id="btnExport2" disabled>⬇ Экспортировать текущий ролик</button>
         <button class="btn wide" id="btnExportAll" disabled>📦 Экспортировать всю очередь</button>
-        <p class="hint">Быстрый движок рендерит покадрово, кадров не теряет. Обычный пишет в реальном времени: ролик на 40 секунд пишется 40 секунд, вкладку не сворачивать. Во время обычного экспорта покажу реальный fps рендера: если он ниже выбранного, файл будет дёргаться, включи лёгкий режим 720×1280.</p>
+        <p class="hint">Стабильный путь: запусти сайт одной командой python3 server.py — экспорт пойдёт через локальный ffmpeg офлайн, каждый кадр гарантированно в файле, готовые ролики также лягут в папку exports. Быстрый браузерный движок рендерит покадрово, кадров не теряет. Обычный пишет в реальном времени: ролик на 40 секунд пишется 40 секунд, вкладку не сворачивать. Во время обычного экспорта покажу реальный fps рендера: если он ниже выбранного, файл будет дёргаться, включи лёгкий режим 720×1280.</p>
       </section>
       <section class="card">
         <h2>✅ Последние экспорты</h2>
@@ -256,7 +257,7 @@
 <div id="saveResult" class="save-result" hidden></div>
 <div id="toast" class="toast" hidden></div>
 
-<script src="effects.js?v=14"></script>
-<script src="app.js?v=14"></script>
+<script src="effects.js?v=15"></script>
+<script src="app.js?v=15"></script>
 </body>
 </html>

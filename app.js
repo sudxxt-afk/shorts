@@ -1791,18 +1791,35 @@
     try { window.MediabunnyAacEncoder.registerAacEncoder(); } catch (e) { /* уже зарегистрирован */ }
     return MB.canEncodeAudio('aac');
   }
+  let ffmpegHealth = null; // null = ещё не проверяли, false = сервера нет
+  async function probeFfmpegServer() {
+    if (!/^https?:$/.test(location.protocol)) { ffmpegHealth = false; return false; }
+    try {
+      const r = await fetch('/api/health', { cache: 'no-store' });
+      const j = await r.json();
+      ffmpegHealth = j && j.ok ? j : false;
+    } catch (e) { ffmpegHealth = false; }
+    updateEngineHint();
+    return !!ffmpegHealth;
+  }
   function updateEngineHint() {
     const engine = $('expEngine').value;
     const ok = fastExportSupported();
-    $('engineHint').textContent = engine === 'realtime'
-      ? 'Обычный движок пишет в реальном времени: ролик на 40 секунд пишется 40 секунд. Вкладку не сворачивать.'
-      : !ok
-        ? '⚠ Этот браузер не умеет WebCodecs (нужен Chrome/Edge и localhost или https). Экспорт сам откатится на обычный, в реальном времени.'
-        : engine === 'auto'
-          ? '🤖 Авто: сначала замеряю скорость быстрого движка на первых кадрах. Если он медленнее реального времени (нет аппаратного энкодера), сам переключаюсь на обычный, чтобы не ждать в 2–3 раза дольше ролика.'
-          : '⚡ Покадровый рендер через WebCodecs, на выходе MP4 (H.264 + AAC). Быстрее реального времени только с аппаратным энкодером; без него может быть медленнее обычного движка, скорость покажу в первые секунды.';
-    $('expFormat').disabled = engine === 'fast';
-    $('formatHint').style.opacity = engine === 'fast' ? '0.45' : '';
+    const ff = ffmpegHealth;
+    $('engineHint').textContent =
+      engine === 'ffmpeg'
+        ? ff ? `🎞 Стабильный экспорт через локальный ffmpeg (${ff.encoder === 'h264_vaapi' ? 'аппаратный энкодер видеокарты' : 'libx264'}): кадры считаются офлайн, каждый гарантированно в файле, 30 fps ровно. Готовый файл также ляжет в папку exports на сервере.`
+             : '⚠ Локальный сервер не найден. Запусти сайт одной командой: python3 server.py (или ./start.sh), затем открой http://localhost:8000. Без сервера экспорт откатится на браузерные движки.'
+        : engine === 'realtime'
+          ? 'Обычный движок пишет в реальном времени: ролик на 40 секунд пишется 40 секунд. Вкладку не сворачивать.'
+          : engine === 'auto'
+            ? ff ? `🤖 Авто: локальный сервер найден, экспортирую через ffmpeg (${ff.encoder === 'h264_vaapi' ? 'аппаратно' : 'libx264'}). Это стабильный офлайн-рендер: кадров не теряется, файл не дёргается.`
+                 : '🤖 Авто: локального сервера нет, поэтому быстрый браузерный движок с замером скорости, при медленности обычный. Для стабильного экспорта запусти: python3 server.py'
+            : !ok
+              ? '⚠ Этот браузер не умеет WebCodecs (нужен Chrome/Edge и localhost или https). Экспорт сам откатится на обычный, в реальном времени.'
+              : '⚡ Покадровый рендер через WebCodecs, на выходе MP4 (H.264 + AAC). Быстрее реального времени только с аппаратным энкодером; без него может быть медленнее обычного движка, скорость покажу в первые секунды.';
+    $('expFormat').disabled = engine === 'fast' || engine === 'ffmpeg';
+    $('formatHint').style.opacity = (engine === 'fast' || engine === 'ffmpeg') ? '0.45' : '';
   }
 
   // Есть ли аппаратный H.264-энкодер на 1080×1920. prefer-hardware без
@@ -2013,8 +2030,8 @@
   }
 
   // офлайн-микс звука: исходник по триммингу + синтез залипалки по событиям
-  async function renderExportAudio(MB, q, mbInput, trimStart, totalDur, fxEvents) {
-    const wantSource = $('expAudio').checked;
+  async function renderExportAudio(MB, q, mbInput, trimStart, totalDur, fxEvents, opts) {
+    const wantSource = !(opts && opts.fxOnly) && $('expAudio').checked;
     const wantFx = state.soundOn && state.effectOn && fxEvents.length > 0;
     if (!wantSource && !wantFx) return null;
     const sr = 48000;
@@ -2366,9 +2383,250 @@
     }
   }
 
+  /* ---------- стабильный экспорт через локальный ffmpeg ----------
+     Браузер детерминированно рендерит кадры 1080×1920 и шлёт JPEG локальному
+     server.py, тот пишет H.264 через ffmpeg pipe (h264_vaapi аппаратно, если
+     работает, иначе libx264 veryfast), затем подмешивает звук исходника по
+     триммингу и WAV синтеза залипалки в AAC. Офлайн: кадр считается сколько
+     надо, но гарантированно попадает в файл — дырок и дёргания нет. */
+  function audioBufferToWav(buf) {
+    const ch = Math.min(2, buf.numberOfChannels), sr = buf.sampleRate, n = buf.length;
+    const bytes = 44 + n * ch * 2;
+    const ab = new ArrayBuffer(bytes), v = new DataView(ab);
+    const wstr = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+    wstr(0, 'RIFF'); v.setUint32(4, bytes - 8, true); wstr(8, 'WAVEfmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, ch, true);
+    v.setUint32(24, sr, true); v.setUint32(28, sr * ch * 2, true);
+    v.setUint16(32, ch * 2, true); v.setUint16(34, 16, true);
+    wstr(36, 'data'); v.setUint32(40, n * ch * 2, true);
+    const chans = [];
+    for (let c = 0; c < ch; c++) chans.push(buf.getChannelData(c));
+    let o = 44;
+    for (let i = 0; i < n; i++) {
+      for (let c = 0; c < ch; c++) {
+        const x = Math.max(-1, Math.min(1, chans[c][i]));
+        v.setInt16(o, x < 0 ? x * 0x8000 : x * 0x7fff, true);
+        o += 2;
+      }
+    }
+    return new Blob([ab], { type: 'audio/wav' });
+  }
+  async function ffApi(path, body, isJson) {
+    const r = await fetch(path, {
+      method: 'POST',
+      headers: isJson ? { 'Content-Type': 'application/json' } : {},
+      body: isJson ? JSON.stringify(body) : body,
+    });
+    let j = null;
+    try { j = await r.json(); } catch (e) {}
+    if (!r.ok || !j || !j.ok) throw new Error((j && j.error) || ('сервер ответил ' + r.status));
+    return j;
+  }
+  // возвращает entry/false, null = сервера нет (фолбэк на браузерные движки)
+  async function exportOneFfmpeg(index) {
+    const q = state.queue[index];
+    if (!q) return false;
+    if (!(await probeFfmpegServer())) return null;
+    state.exporting = true;
+    state.fastExporting = true;
+    exportCancel = false;
+    pauseVideo();
+    state.banners.forEach(b => { if (b.kind === 'video') b.el.pause(); });
+    updateExportButtons();
+    $('exportBar').hidden = false;
+    $('exportFill').style.width = '0%';
+    $('exportText').textContent = '🎞 Подготовка ffmpeg-экспорта… предпросмотр остановлен';
+    const bail = value => {
+      state.exporting = false; state.fastExporting = false;
+      applyPreviewSize(); $('exportBar').hidden = true; updateExportButtons();
+      return value;
+    };
+    let MB = null;
+    try { MB = await loadMediabunny(); } catch (e) { /* seek-фолбэк ниже */ }
+    const fps = +$('expFps').value === 60 ? 60 : 30;
+    const bitrate = +$('expBitrate').value;
+    if (index !== state.current) {
+      loadVideo(index);
+      await new Promise(res => {
+        const check = () => (video.readyState >= 2 && duration()) ? res() : setTimeout(check, 120);
+        check();
+      });
+    }
+    const trimStart = state.trimStart, trimEnd = trimEndEff();
+    const totalDur = trimEnd - trimStart;
+    if (!(totalDur > 0.05)) {
+      setQueueError(q, 'слишком короткий отрезок для экспорта');
+      showExportError(q);
+      return bail(false);
+    }
+    const totalFrames = Math.max(1, Math.round(totalDur * fps));
+    const timestamps = [];
+    for (let i = 0; i < totalFrames; i++) timestamps.push(trimStart + i / fps);
+    q.status = 'ffmpeg-экспорт…'; renderQueue();
+    const savedColors = [state.color1, state.color2, state.fxBg];
+    const savedMut = { timer: mutateTimer, factor: mutateSpeedFactor, target: mutateSpeedTarget, mix: colorMix };
+    let source = null, bannerPrep = null, sessionId = null;
+    applyExportPerf();
+    const exportCanvas = typeof OffscreenCanvas !== 'undefined'
+      ? new OffscreenCanvas(W, H) : canvas;
+    if (exportCanvas === canvas) applyFullSize();
+    const prevCtx = ctx;
+    if (exportCanvas !== canvas) ctx = exportCanvas.getContext('2d', { alpha: false });
+    const fxEvents = [];
+    let curFrameT = 0;
+    const t0 = performance.now();
+    try {
+      const start = await ffApi('/api/export/start', {
+        fps, bitrate, totalFrames, duration: totalDur, trimStart,
+        wantSourceAudio: $('expAudio').checked,
+        filename: makeExportFilename(q.name, 'mp4'),
+      }, true);
+      sessionId = start.id;
+      $('exportText').textContent = '🎞 Загружаю исходник на локальный сервер…';
+      const ext = (q.name.match(/\.[^.]+$/) || ['.mp4'])[0];
+      await fetch('/api/export/' + sessionId + '/source', {
+        method: 'POST', headers: { 'X-Filename': 'source' + ext }, body: q.file,
+      }).then(async r => { const j = await r.json(); if (!j.ok) throw new Error(j.error); });
+      await ffApi('/api/export/' + sessionId + '/begin', null, true);
+
+      if (MB) {
+        try { source = await openMbFrameSource(MB, q.file, timestamps); }
+        catch (e) { source = await openSeekFrameSource(q, trimStart, fps); }
+      } else {
+        source = await openSeekFrameSource(q, trimStart, fps);
+      }
+      bannerPrep = await prepareBannerFrames();
+      window.FX.reset();
+      fxTime = 0;
+      mutateTimer = 0; mutateSpeedFactor = 1; mutateSpeedTarget = 1; colorMix = 1;
+      const fxLastAt = {};
+      fxSoundSink = (type, pitch) => {
+        if (!state.soundOn || !state.effectOn) return;
+        const minGap = (FX_SOUND_MIN_GAP[type] ?? 60) / 1000;
+        if (fxLastAt[type] !== undefined && curFrameT - fxLastAt[type] < minGap) return;
+        fxLastAt[type] = curFrameT;
+        if (fxEvents.length < 60000) fxEvents.push({ type, pitch, t: curFrameT });
+      };
+      const yieldMain = () => (window.scheduler && scheduler.yield)
+        ? scheduler.yield() : new Promise(r => setTimeout(r, 0));
+      let lastYield = performance.now(), lastProgress = 0;
+      // пайплайн: декод следующего кадра параллельно с отправкой текущего
+      let nextFrPromise = source.prefetch ? source.next(0) : null;
+      if (nextFrPromise) nextFrPromise.catch(() => {});
+      let sendPromise = Promise.resolve();
+      for (let i = 0; i < totalFrames; i++) {
+        if (exportCancel) break;
+        curFrameT = i / fps;
+        const fr = source.prefetch ? await nextFrPromise : await source.next(i);
+        if (source.prefetch && i + 1 < totalFrames) {
+          nextFrPromise = source.next(i + 1);
+          nextFrPromise.catch(() => {});
+        }
+        const bannerDrawables = new Map();
+        for (const b of state.banners) {
+          if (b.kind === 'video' && b.el.duration) await seekTo(b.el, curFrameT % b.el.duration);
+          else {
+            const d = bannerDrawableAt(bannerPrep, b, curFrameT);
+            if (d) bannerDrawables.set(b.id, d);
+          }
+        }
+        stepMutations(1 / fps);
+        fxTime += (1 / fps) * state.speed * mutateSpeedFactor;
+        drawFrame(true, {
+          w: fr.w, h: fr.h, t: curFrameT, frameIndex: i,
+          progress: totalFrames > 1 ? i / (totalFrames - 1) : 0,
+          drawTo: fr.drawTo, bannerDrawables,
+        });
+        const blob = exportCanvas.convertToBlob
+          ? await exportCanvas.convertToBlob({ type: 'image/jpeg', quality: 0.94 })
+          : await new Promise(res => exportCanvas.toBlob(res, 'image/jpeg', 0.94));
+        await sendPromise; // порядок кадров на сервере строго последовательный
+        sendPromise = ffApi('/api/export/' + sessionId + '/frame', blob, false);
+        sendPromise.catch(() => {});
+        if (performance.now() - lastYield > 32) {
+          lastYield = performance.now();
+          await yieldMain();
+        }
+        if (performance.now() - lastProgress > 400 || i === totalFrames - 1) {
+          lastProgress = performance.now();
+          const done = i + 1;
+          const elapsed = (performance.now() - t0) / 1000;
+          const speedX = elapsed > 0.5 ? (done / fps) / elapsed : 0;
+          const eta = speedX > 0 ? (totalFrames - done) / fps / speedX : 0;
+          $('exportFill').style.width = Math.round(done / totalFrames * 100) + '%';
+          $('exportText').textContent =
+            `🎞 ffmpeg-экспорт «${q.name}»: ${Math.round(done / totalFrames * 100)}% · кадр ${done}/${totalFrames}` +
+            (eta > 1 ? ` · осталось ~${Math.ceil(eta)} сек` : '') +
+            (speedX > 0 ? ` · скорость ${speedX.toFixed(1)}×` : '');
+        }
+      }
+      fxSoundSink = null;
+      if (exportCancel) {
+        await ffApi('/api/export/' + sessionId + '/cancel', null, true).catch(() => {});
+        q.status = 'отменено'; renderQueue();
+        toast('Экспорт отменён');
+        return false;
+      }
+      await sendPromise;
+      // звук залипалки: офлайн-рендер в WAV, сервер подмешает в AAC
+      if (state.soundOn && state.effectOn && fxEvents.length) {
+        $('exportText').textContent = '🎞 Рендерю звук залипалки…';
+        const fxBuf = await renderExportAudio(MB, q, null, trimStart, totalDur, fxEvents, { fxOnly: true });
+        if (fxBuf) await ffApi('/api/export/' + sessionId + '/fxaudio', audioBufferToWav(fxBuf), false);
+      }
+      $('exportText').textContent = '🎞 ffmpeg собирает MP4 и подмешивает звук…';
+      const fin = await ffApi('/api/export/' + sessionId + '/finish', null, true);
+      sessionId = null;
+      const blob = await (await fetch(fin.download)).blob();
+      const entry = await saveExportBlob(blob, q.name, 'mp4', totalDur);
+      q.status = entry.status === 'error' ? '⚠ не сохранено' : 'готово ✓ MP4 🎞';
+      renderQueue();
+      const took = (performance.now() - t0) / 1000;
+      if (entry.status !== 'error') {
+        const x = totalDur / Math.max(took, 0.01);
+        toast(`🎞 ffmpeg-экспорт за ${took.toFixed(1)} сек (${x.toFixed(1)}×), энкодер ${fin.encoder}. ` +
+          `Копия файла: папка exports на сервере (${fin.file})`, 7000);
+      }
+      return entry;
+    } catch (e) {
+      console.error('ffmpeg-экспорт:', e);
+      if (sessionId) ffApi('/api/export/' + sessionId + '/cancel', null, true).catch(() => {});
+      setQueueError(q, 'ffmpeg-движок: ' + errText(e), e && e.stack ? String(e.stack).slice(0, 600) : '');
+      showExportError(q, '⚠ ffmpeg-экспорт не удался');
+      return false;
+    } finally {
+      fxSoundSink = null;
+      ctx = prevCtx;
+      if (bannerPrep) bannerPrep.forEach(p => p.frames.forEach(f => { try { f.bmp.close(); } catch (e) {} }));
+      if (source) source.close();
+      state.color1 = savedColors[0]; state.color2 = savedColors[1]; state.fxBg = savedColors[2];
+      mutateTimer = savedMut.timer; mutateSpeedFactor = savedMut.factor;
+      mutateSpeedTarget = savedMut.target; colorMix = savedMut.mix;
+      window.FX.reset();
+      fxTime = 0;
+      state.banners.forEach(b => { if (b.kind === 'video') b.el.play().catch(() => {}); });
+      state.exporting = false;
+      state.fastExporting = false;
+      applyPreviewSize();
+      $('exportBar').hidden = true;
+      updateExportButtons();
+    }
+  }
+
+
   async function exportOne(index, inBatch) {
     if (!inBatch) await ensureSaveReady();
     const engine = $('expEngine').value;
+    if (engine === 'ffmpeg' || engine === 'auto') {
+      clearQueueError(state.queue[index]);
+      const ff = await exportOneFfmpeg(index);
+      if (ff !== null) return ff;
+      toast('⚠ Локальный сервер не найден. Для стабильного ffmpeg-экспорта запусти: python3 server.py — ' +
+        'а сейчас экспортирую браузерным движком.', 9000);
+      if (engine === 'ffmpeg') {
+        // честный фолбэк: авто-цепочка браузерных движков ниже
+      }
+    }
     if (engine === 'auto' && fastTooSlow) {
       // уже замеряли в этом сеансе: быстрый медленнее обычного
       return exportOneRealtime(index);
@@ -2591,6 +2849,7 @@
   } catch (e) { syncUIFromState(); }
   updateFormatHint();
   updateEngineHint();
+  probeFfmpegServer();
   updateExportButtons();
   renderSaveFolder();
   renderExportHistory();

@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""Shorts Залипалки — локальный сервер со стабильным ffmpeg-экспортом.
+
+Запуск одной командой:  python3 server.py   (или ./start.sh)
+Открыть:                http://localhost:8000
+
+Как работает экспорт (стабильно, без привязки к реальному времени):
+  1. Браузер детерминированно рендерит кадры 1080×1920 (видео + залипалка +
+     баннеры + заголовок) и шлёт их сюда по одному JPEG.
+  2. Сервер пишет кадры в ffmpeg через pipe: H.264 — аппаратный h264_vaapi
+     (Intel), если реально работает, иначе libx264 superfast.
+  3. Звук: исходник по триммингу + синтезированный звук залипалки (WAV из
+     браузера) миксуются ffmpeg в AAC.
+Каждый кадр гарантированно попадает в файл: сколько бы ни считался кадр,
+дырки в видео не будет. Никаких зависимостей, только Python stdlib + ffmpeg.
+Слушает только 127.0.0.1 — снаружи недоступен.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import quote, unquote, urlparse
+
+ROOT = Path(__file__).resolve().parent
+EXPORTS = ROOT / "exports"
+HOST = "127.0.0.1"
+PORT = int(os.environ.get("PORT", "8000"))
+
+SESSIONS = {}
+SESSIONS_LOCK = threading.Lock()
+ENCODER_CACHE = None  # 'h264_vaapi' | 'libx264' | None (нет ffmpeg)
+
+
+def ffmpeg_path():
+    return shutil.which("ffmpeg")
+
+
+def probe_encoder():
+    """Проверяем аппаратный VAAPI реальным тестовым энкодом, а не списком
+    кодеков: h264_vaapi может числиться, но без /dev/dri и драйвера падать."""
+    global ENCODER_CACHE
+    if ENCODER_CACHE is not None:
+        return ENCODER_CACHE
+    ff = ffmpeg_path()
+    if not ff:
+        ENCODER_CACHE = ""
+        return ENCODER_CACHE
+    enc = "libx264"
+    if Path("/dev/dri/renderD128").exists():
+        try:
+            r = subprocess.run(
+                [ff, "-hide_banner", "-loglevel", "error",
+                 "-vaapi_device", "/dev/dri/renderD128",
+                 "-f", "lavfi", "-i", "color=black:s=256x256:r=30",
+                 "-frames:v", "5", "-vf", "format=nv12,hwupload",
+                 "-c:v", "h264_vaapi", "-f", "null", "-"],
+                capture_output=True, timeout=20)
+            if r.returncode == 0:
+                enc = "h264_vaapi"
+        except Exception:
+            pass
+    ENCODER_CACHE = enc
+    return enc
+
+
+def sanitize_filename(name, fallback="shorts.mp4"):
+    name = Path(str(name or "")).name
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", name)
+    name = re.sub(r"\s+", "-", name).strip(".-")
+    if not name.lower().endswith(".mp4"):
+        name = (name or "shorts") + ".mp4"
+    return name[:140] or fallback
+
+
+def unique_path(directory, filename):
+    p = directory / filename
+    n = 2
+    while p.exists():
+        p = directory / f"{p.stem} ({n}){p.suffix}"
+        n += 1
+    return p
+
+
+def probe_has_audio(path):
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe or not path:
+        return False
+    try:
+        r = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "a",
+             "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=30)
+        return bool(r.stdout.strip())
+    except Exception:
+        return False
+
+
+class Session:
+    def __init__(self, cfg):
+        self.id = uuid.uuid4().hex
+        self.fps = 60 if int(cfg.get("fps", 30)) == 60 else 30
+        self.bitrate = max(1_000_000, min(60_000_000, int(cfg.get("bitrate", 8_000_000))))
+        self.total_frames = max(1, int(cfg.get("totalFrames", 1)))
+        self.duration = max(0.05, float(cfg.get("duration", self.total_frames / self.fps)))
+        self.trim_start = max(0.0, float(cfg.get("trimStart", 0)))
+        self.want_source_audio = bool(cfg.get("wantSourceAudio", True))
+        self.filename = sanitize_filename(cfg.get("filename"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="shorts-export-"))
+        self.source_path = None
+        self.fx_path = None
+        self.proc = None
+        self.frames_written = 0
+        self.output_path = None
+        self.encoder = probe_encoder()
+        self.lock = threading.Lock()
+        self.done = False
+
+    def log_tail(self, limit=1500):
+        try:
+            data = (self.tmp / "ffmpeg.log").read_bytes()[-limit:]
+            return data.decode("utf-8", "replace").strip()
+        except Exception:
+            return ""
+
+    def begin(self):
+        # Этап 1: только видео из кадров браузера. Звук залипалки известен
+        # только после рендера всех кадров, поэтому звук подмешиваем на
+        # этапе 2 в finish() копированием видео без перекодирования.
+        ff = ffmpeg_path()
+        if not ff or not self.encoder:
+            raise RuntimeError("ffmpeg не найден. Установи ffmpeg и перезапусти сервер.")
+        EXPORTS.mkdir(exist_ok=True)
+        self.output_path = unique_path(EXPORTS, self.filename)
+        self.video_tmp = self.tmp / "video-only.mp4"
+        cmd = [ff, "-hide_banner", "-loglevel", "error", "-y"]
+        if self.encoder == "h264_vaapi":
+            cmd += ["-vaapi_device", "/dev/dri/renderD128"]
+        cmd += ["-f", "image2pipe", "-framerate", str(self.fps), "-i", "pipe:0"]
+        cmd += ["-vf", "format=nv12,hwupload" if self.encoder == "h264_vaapi" else "format=yuv420p",
+                "-r", str(self.fps), "-frames:v", str(self.total_frames), "-an"]
+        if self.encoder == "h264_vaapi":
+            cmd += ["-c:v", "h264_vaapi"]
+        else:
+            cmd += ["-c:v", "libx264", "-preset", "superfast", "-profile:v", "high"]
+        cmd += ["-b:v", str(self.bitrate), "-maxrate", str(self.bitrate),
+                "-bufsize", str(self.bitrate * 2), "-g", str(self.fps * 2),
+                str(self.video_tmp)]
+        log = open(self.tmp / "ffmpeg.log", "wb")
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                     stdout=subprocess.DEVNULL, stderr=log)
+
+    def mux_audio(self):
+        ff = ffmpeg_path()
+        dur = f"{self.duration:.3f}"
+        cmd = [ff, "-hide_banner", "-loglevel", "error", "-y",
+               "-i", str(self.video_tmp)]
+        audio_inputs = []
+        idx = 1
+        has_source_audio = (self.want_source_audio and self.source_path
+                            and probe_has_audio(self.source_path))
+        if has_source_audio:
+            cmd += ["-ss", f"{self.trim_start:.3f}", "-t", dur, "-i", str(self.source_path)]
+            audio_inputs.append((idx, "source")); idx += 1
+        if self.fx_path:
+            cmd += ["-i", str(self.fx_path)]
+            audio_inputs.append((idx, "fx")); idx += 1
+        if not audio_inputs:
+            cmd += ["-f", "lavfi", "-t", dur,
+                    "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+            audio_inputs.append((idx, "silence"))
+        filters, labels = [], []
+        for i, (inp, kind) in enumerate(audio_inputs):
+            vol = ",volume=0.92" if kind == "source" else ""
+            filters.append(f"[{inp}:a]aresample=48000{vol},apad,atrim=0:{dur},asetpts=PTS-STARTPTS[a{i}]")
+            labels.append(f"[a{i}]")
+        if len(labels) > 1:
+            filters.append("".join(labels) +
+                           f"amix=inputs={len(labels)}:duration=first:dropout_transition=0,atrim=0:{dur}[a]")
+        else:
+            filters.append(f"{labels[0]}anull[a]")
+        cmd += ["-filter_complex", ";".join(filters),
+                "-map", "0:v", "-map", "[a]",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                "-ar", "48000", "-ac", "2", "-movflags", "+faststart",
+                str(self.output_path)]
+        with open(self.tmp / "ffmpeg-mux.log", "wb") as log:
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=log, timeout=600)
+        if r.returncode != 0:
+            tail = ""
+            try:
+                tail = (self.tmp / "ffmpeg-mux.log").read_bytes()[-1500:].decode("utf-8", "replace")
+            except Exception:
+                pass
+            raise RuntimeError("ffmpeg не подмешал звук. " + tail.strip())
+
+    def write_frame(self, data):
+        if not self.proc or self.proc.poll() is not None:
+            raise RuntimeError("ffmpeg завершился раньше времени. " + self.log_tail())
+        try:
+            self.proc.stdin.write(data)
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError) as e:
+            raise RuntimeError("ffmpeg оборвал приём кадров: " + self.log_tail()) from e
+        self.frames_written += 1
+
+    def finish(self):
+        if not self.proc:
+            raise RuntimeError("экспорт не был начат")
+        if self.frames_written != self.total_frames:
+            self.cancel()
+            raise RuntimeError(
+                f"кадров получено {self.frames_written} из {self.total_frames}, файл не собран")
+        try:
+            self.proc.stdin.close()
+        except Exception:
+            pass
+        rc = self.proc.wait(timeout=600)
+        if rc == 0:
+            self.mux_audio()
+        if rc != 0 or not self.output_path.exists() or self.output_path.stat().st_size == 0:
+            tail = self.log_tail()
+            self.cleanup()
+            raise RuntimeError("ffmpeg не собрал файл. " + tail)
+        result = {
+            "ok": True,
+            "file": self.output_path.name,
+            "size": self.output_path.stat().st_size,
+            "encoder": self.encoder,
+            "frames": self.frames_written,
+            "fps": self.fps,
+            "download": "/exports/" + quote(self.output_path.name),
+        }
+        self.done = True
+        self.cleanup(keep_output=True)
+        return result
+
+    def cancel(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.kill()
+                self.proc.wait(timeout=10)
+            except Exception:
+                pass
+        if self.output_path and not self.done:
+            try:
+                self.output_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        self.cleanup()
+
+    def cleanup(self, keep_output=False):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json",
+    ".png": "image/png", ".jpg": "image/jpeg", ".svg": "image/svg+xml",
+    ".mp4": "video/mp4", ".webm": "video/webm",
+    ".md": "text/markdown; charset=utf-8",
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "ShortsLocal/1.0"
+
+    def log_message(self, fmt, *args):
+        pass  # не шумим в консоль на каждый кадр
+
+    # ---------- helpers ----------
+    def send_json(self, obj, status=200):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_body(self, limit=512 * 1024 * 1024):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > limit:
+            raise ValueError("слишком большой запрос")
+        return self.rfile.read(length) if length else b""
+
+    def stream_body_to_file(self, path, limit=8 * 1024 * 1024 * 1024):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > limit:
+            raise ValueError("файл слишком большой")
+        left = length
+        with open(path, "wb") as f:
+            while left > 0:
+                chunk = self.rfile.read(min(1024 * 1024, left))
+                if not chunk:
+                    break
+                f.write(chunk)
+                left -= len(chunk)
+        return length - left
+
+    def get_session(self, sid):
+        with SESSIONS_LOCK:
+            return SESSIONS.get(sid)
+
+    def drop_session(self, sid):
+        with SESSIONS_LOCK:
+            SESSIONS.pop(sid, None)
+
+    # ---------- GET ----------
+    def do_GET(self):
+        path = unquote(urlparse(self.path).path)
+        if path == "/api/health":
+            enc = probe_encoder()
+            self.send_json({
+                "ok": bool(enc),
+                "ffmpeg": bool(ffmpeg_path()),
+                "encoder": enc or None,
+                "exportsDir": str(EXPORTS),
+            })
+            return
+        if path == "/":
+            path = "/index.html"
+        # статика только из папки сайта, exports — только готовые mp4
+        if path.startswith("/exports/"):
+            name = Path(path).name
+            target = EXPORTS / name
+            if not name.lower().endswith(".mp4") or not target.is_file():
+                self.send_json({"ok": False, "error": "файл не найден"}, 404)
+                return
+            self.send_file(target, download=True)
+            return
+        target = (ROOT / path.lstrip("/")).resolve()
+        if ROOT not in target.parents and target != ROOT:
+            self.send_json({"ok": False, "error": "запрещено"}, 403)
+            return
+        if not target.is_file() or ".git" in target.parts:
+            self.send_json({"ok": False, "error": "не найдено"}, 404)
+            return
+        self.send_file(target)
+
+    def send_file(self, target, download=False):
+        size = target.stat().st_size
+        self.send_response(200)
+        self.send_header("Content-Type", MIME.get(target.suffix.lower(),
+                                                  "application/octet-stream"))
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", "no-store")
+        if download:
+            self.send_header("Content-Disposition",
+                             "attachment; filename*=UTF-8''" + quote(target.name))
+        self.end_headers()
+        with open(target, "rb") as f:
+            shutil.copyfileobj(f, self.wfile, 1024 * 256)
+
+    # ---------- POST ----------
+    def do_POST(self):
+        path = unquote(urlparse(self.path).path)
+        try:
+            if path == "/api/export/start":
+                cfg = json.loads(self.read_body(1024 * 1024) or b"{}")
+                sess = Session(cfg)
+                if not sess.encoder:
+                    sess.cleanup()
+                    self.send_json({"ok": False,
+                                    "error": "ffmpeg не найден. Установи ffmpeg и перезапусти сервер."}, 500)
+                    return
+                with SESSIONS_LOCK:
+                    SESSIONS[sess.id] = sess
+                self.send_json({"ok": True, "id": sess.id, "encoder": sess.encoder})
+                return
+
+            m = re.match(r"^/api/export/([0-9a-f]{32})/(source|fxaudio|begin|frame|finish|cancel)$", path)
+            if not m:
+                self.send_json({"ok": False, "error": "неизвестный запрос"}, 404)
+                return
+            sess = self.get_session(m.group(1))
+            action = m.group(2)
+            if not sess:
+                self.read_body(64 * 1024 * 1024)
+                self.send_json({"ok": False, "error": "сессия экспорта не найдена"}, 404)
+                return
+
+            with sess.lock:
+                if action == "source":
+                    ext = Path(self.headers.get("X-Filename", "source.mp4")).suffix.lower()
+                    if ext not in (".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"):
+                        ext = ".mp4"
+                    sess.source_path = sess.tmp / ("source" + ext)
+                    self.stream_body_to_file(sess.source_path)
+                    self.send_json({"ok": True})
+                elif action == "fxaudio":
+                    sess.fx_path = sess.tmp / "fx.wav"
+                    self.stream_body_to_file(sess.fx_path, limit=512 * 1024 * 1024)
+                    self.send_json({"ok": True})
+                elif action == "begin":
+                    self.read_body(1024 * 1024)
+                    sess.begin()
+                    self.send_json({"ok": True, "encoder": sess.encoder})
+                elif action == "frame":
+                    data = self.read_body(16 * 1024 * 1024)
+                    sess.write_frame(data)
+                    self.send_json({"ok": True, "frames": sess.frames_written})
+                elif action == "finish":
+                    self.read_body(1024 * 1024)
+                    result = sess.finish()
+                    self.drop_session(sess.id)
+                    self.send_json(result)
+                elif action == "cancel":
+                    self.read_body(1024 * 1024)
+                    sess.cancel()
+                    self.drop_session(sess.id)
+                    self.send_json({"ok": True})
+        except Exception as e:
+            self.send_json({"ok": False, "error": str(e)}, 500)
+
+
+def main():
+    EXPORTS.mkdir(exist_ok=True)
+    enc = probe_encoder()
+    if not ffmpeg_path():
+        print("⚠ ffmpeg не найден: сайт откроется, но ffmpeg-экспорт недоступен.")
+        print("  Установи ffmpeg (Fedora: sudo dnf install ffmpeg) и перезапусти.")
+    else:
+        print(f"ffmpeg: энкодер {enc}" +
+              (" (аппаратный, видеокарта)" if enc == "h264_vaapi" else " (программный)"))
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    print(f"🎬 Shorts Залипалки: http://localhost:{PORT}")
+    print(f"   Готовые ролики сервера: {EXPORTS}")
+    print("   Остановка: Ctrl+C")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nОстановлено.")
+
+
+if __name__ == "__main__":
+    main()
