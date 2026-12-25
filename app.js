@@ -96,9 +96,14 @@
   // Поэтому по умолчанию экспорт без тяжёлых теней, полное свечение — опция.
   const EXPORT_FX_PERF = {
     fast: { glowScale: 0, particleCap: 180, particleScale: 0.55, trailMax: 7, ballScale: 0.55, detail: 0.6 },
+    // совсем лёгкий: когда даже 720×1280 дорого. Снижаем качество эффекта,
+    // но fps экспорта никогда не трогаем: всегда выбор пользователя (30/60).
+    lite: { glowScale: 0, particleCap: 60, particleScale: 0.3, trailMax: 0, ballScale: 0.4, detail: 0.4 },
     full: null, // setPerf(null) = максимум: glow, частицы, трейлы
   };
+  let exportPerfOverride = null; // 'lite' на время одного экспорта, если комп слабый
   function applyExportPerf() {
+    if (exportPerfOverride) { window.FX.setPerf(EXPORT_FX_PERF[exportPerfOverride]); return; }
     window.FX.setPerf(EXPORT_FX_PERF[state.expFxQuality] || EXPORT_FX_PERF.fast);
   }
   function applyFullSize() {
@@ -207,7 +212,7 @@
     if (!window.FX.list.some(f => f.id === state.effect)) state.effect = 'ring-escape';
     if (!['fast', 'full'].includes(state.expFxQuality)) state.expFxQuality = 'fast';
     if (o.settingsV2) {
-      if (o.expFps) $('expFps').value = o.expFps;
+      $('expFps').value = String(o.expFps) === '60' ? '60' : '30'; // только 30/60, никакого авто-24
       if (o.expBitrate) $('expBitrate').value = o.expBitrate;
       if (o.expEngine) $('expEngine').value = o.expEngine;
     } else {
@@ -1569,26 +1574,27 @@
       showExportError(q);
       return false;
     }
-    let fps = +$('expFps').value || 30;
+    const fps = +$('expFps').value || 30; // fps всегда выбор пользователя, авто его не снижает
     state.exporting = true; updateExportButtons(); // loop перестаёт рисовать предпросмотр
     // разрешение: авто меряет кадр и выбирает плавное
     const resMode = $('expRes') ? $('expRes').value : 'auto';
     let scale = resMode === '720' ? 2 / 3 : 1;
     let frameCostMs = 0;
+    exportPerfOverride = null;
     if (resMode === 'auto') {
       frameCostMs = measureFrameCost(1, fps);
       // бюджет кадра с запасом на энкодер и декод видео
       if (frameCostMs > 1000 / fps * 0.38) {
         scale = 2 / 3;
         const cost720 = measureFrameCost(scale, fps);
-        let fpsNote = '';
-        if (cost720 > 1000 / fps * 0.38 && fps > 24) {
-          // даже 720 не держит fps: ровные 24 fps плавнее, чем дёрганые 30
-          fps = 24;
-          fpsNote = ` Кадр в 720×1280 стоит ${Math.round(cost720)} мс, поэтому пишу ровные 24 fps.`;
+        let liteNote = '';
+        if (cost720 > 1000 / fps * 0.38) {
+          // даже 720 дорого: режем качество эффекта, fps не трогаем
+          exportPerfOverride = 'lite';
+          liteNote = ` Кадр в 720×1280 стоит ${Math.round(cost720)} мс, поэтому ещё урезал частицы и детали эффекта. ${fps} fps сохраняю.`;
         }
-        toast(`🤖 Кадр в 1080×1920 стоит ${Math.round(frameCostMs)} мс, комп не держит ${+$('expFps').value || 30} fps. ` +
-          'Экспортирую в лёгком режиме 720×1280, файл будет плавным.' + fpsNote, 9000);
+        toast(`🤖 Кадр в 1080×1920 стоит ${Math.round(frameCostMs)} мс, комп не держит ${fps} fps в полном размере. ` +
+          'Экспортирую в лёгком режиме 720×1280, файл будет плавным.' + liteNote, 9000);
       }
     }
     const expW = Math.round(W * scale), expH = Math.round(H * scale);
@@ -1631,7 +1637,7 @@
       });
     } catch (e) {
       state.exporting = false;
-      ctx = prevCtx; rtExportScale = 1; applyPreviewSize(); updateExportButtons();
+      ctx = prevCtx; rtExportScale = 1; exportPerfOverride = null; applyPreviewSize(); updateExportButtons();
       setQueueError(q, 'MediaRecorder не стартовал: ' + errText(e), 'mimeType: ' + mime);
       showExportError(q);
       return false;
@@ -1661,7 +1667,7 @@
     }
     if (video.paused) {
       state.exporting = false;
-      ctx = prevCtx; rtExportScale = 1; applyPreviewSize();
+      ctx = prevCtx; rtExportScale = 1; exportPerfOverride = null; applyPreviewSize();
       $('exportBar').hidden = true;
       updateExportButtons();
       setQueueError(q, 'видео не запустилось для экспорта' + (playErr ? ': ' + errText(playErr) : ''),
@@ -1698,7 +1704,7 @@
     try { if (rec.state !== 'inactive') rec.stop(); } catch (e) {}
     await done;
     state.exporting = false;
-    ctx = prevCtx; rtExportScale = 1; applyPreviewSize();
+    ctx = prevCtx; rtExportScale = 1; exportPerfOverride = null; applyPreviewSize();
     $('exportBar').hidden = true;
     updateExportButtons();
     if (exportCancel) { q.status = 'отменено'; renderQueue(); toast('Экспорт отменён'); return false; }
