@@ -46,6 +46,20 @@
     };
   }
 
+  /* ---------- производительность ----------
+     Предпросмотр рисуется в уменьшенном разрешении и с урезанным glow/
+     частицами/трейлами, экспорт — в полном качестве. Приложение выставляет
+     режим через FX.setPerf(); значения по умолчанию = экспортные. */
+  const PERF = { glowScale: 1, particleCap: 700, particleScale: 1, trailMax: 20, ballScale: 1 };
+  function setPerf(p) {
+    if (!p) { Object.assign(PERF, { glowScale: 1, particleCap: 700, particleScale: 1, trailMax: 20, ballScale: 1 }); return; }
+    if (p.glowScale !== undefined) PERF.glowScale = p.glowScale;
+    if (p.particleCap !== undefined) PERF.particleCap = p.particleCap;
+    if (p.particleScale !== undefined) PERF.particleScale = p.particleScale;
+    if (p.trailMax !== undefined) PERF.trailMax = p.trailMax;
+    if (p.ballScale !== undefined) PERF.ballScale = p.ballScale;
+  }
+
   // Звуковые события: приложение подписывается через FX.onSound.
   function emit(type, pitch) {
     try { if (window.FX && window.FX.onSound) window.FX.onSound(type, pitch); } catch (e) {}
@@ -71,21 +85,37 @@
   }
 
   /* ---------- общие рисовалки ---------- */
+  // Фон зоны кэшируется в офскрин: градиент + ~280 точек сетки каждый кадр
+  // были заметной статьёй расхода. При мутации палитры цвет ползёт плавно,
+  // поэтому кэш обновляем не чаще раза в 250 мс — глазу незаметно.
+  let zoneBgCache = null;
   function zoneBg(ctx, x, y, w, h, s) {
-    const g = ctx.createRadialGradient(x + w / 2, y + h / 2, 40, x + w / 2, y + h / 2, Math.max(w, h) * 0.75);
-    g.addColorStop(0, rgba(s.bg, 0.88));
-    g.addColorStop(0.55, 'rgba(5,5,12,0.96)');
-    g.addColorStop(1, '#000000');
-    ctx.fillStyle = g;
-    ctx.fillRect(x, y, w, h);
-    // едва заметная сетка точек
-    ctx.fillStyle = 'rgba(255,255,255,0.05)';
-    const step = 54;
-    for (let px = x + step / 2; px < x + w; px += step) {
-      for (let py = y + step / 2; py < y + h; py += step) {
-        ctx.beginPath(); ctx.arc(px, py, 2.2, 0, TAU); ctx.fill();
+    const now = performance.now();
+    // кэш в разрешении предпросмотра, а не логическом: иначе даунскейл
+    // полноразмерной картинки каждый кадр съедает выигрыш
+    const sc = Math.round(clamp(Math.abs(ctx.getTransform().a) || 1, 0.25, 1) * 20) / 20;
+    const c = zoneBgCache;
+    if (!c || c.w !== w || c.h !== h || c.sc !== sc || (c.bg !== s.bg && now - c.at > 250)) {
+      const cv = document.createElement('canvas');
+      cv.width = Math.max(2, Math.round(w * sc)); cv.height = Math.max(2, Math.round(h * sc));
+      const g2 = cv.getContext('2d');
+      g2.setTransform(sc, 0, 0, sc, 0, 0);
+      const g = g2.createRadialGradient(w / 2, h / 2, 40, w / 2, h / 2, Math.max(w, h) * 0.75);
+      g.addColorStop(0, rgba(s.bg, 0.88));
+      g.addColorStop(0.55, 'rgba(5,5,12,0.96)');
+      g.addColorStop(1, '#000000');
+      g2.fillStyle = g;
+      g2.fillRect(0, 0, w, h);
+      g2.fillStyle = 'rgba(255,255,255,0.05)';
+      const step = 54;
+      for (let px = step / 2; px < w; px += step) {
+        for (let py = step / 2; py < h; py += step) {
+          g2.beginPath(); g2.arc(px, py, 2.2, 0, TAU); g2.fill();
+        }
       }
+      zoneBgCache = { cv, w, h, sc, bg: s.bg, at: now };
     }
+    ctx.drawImage(zoneBgCache.cv, x, y, w, h);
   }
 
 
@@ -93,7 +123,8 @@
     ctx.save();
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     ctx.font = `900 ${size || 120}px Arial, sans-serif`;
-    ctx.shadowColor = color; ctx.shadowBlur = 34;
+    if (PERF.glowScale >= 1) { ctx.shadowColor = color; ctx.shadowBlur = 34; }
+    else { ctx.lineWidth = 10; ctx.strokeStyle = 'rgba(0,0,0,0.55)'; ctx.strokeText(text, cx, cy); }
     ctx.fillStyle = color;
     ctx.globalAlpha = 0.92;
     ctx.fillText(text, cx, cy);
@@ -101,6 +132,7 @@
   }
 
   function burst(st, px, py, hue, n, power) {
+    n = Math.max(1, Math.round(n * PERF.particleScale));
     for (let i = 0; i < n; i++) {
       const a = st.rand() * TAU;
       const v = (0.25 + st.rand() * 0.95) * (power || 380);
@@ -114,7 +146,7 @@
         rot: st.rand() * TAU, vr: (st.rand() - 0.5) * 16,
       });
     }
-    if (st.parts.length > 700) st.parts.splice(0, st.parts.length - 700);
+    if (st.parts.length > PERF.particleCap) st.parts.splice(0, st.parts.length - PERF.particleCap);
   }
 
   function drawParts(ctx, st, dt) {
@@ -129,7 +161,7 @@
       ctx.save();
       ctx.translate(p.x, p.y); ctx.rotate(p.rot);
       ctx.fillStyle = hsl(p.hue, 100, 64, a);
-      ctx.shadowColor = hsl(p.hue, 100, 60, a); ctx.shadowBlur = 10;
+      ctx.shadowColor = hsl(p.hue, 100, 60, a); ctx.shadowBlur = (10) * PERF.glowScale;
       if (p.rect) ctx.fillRect(-p.r, -p.r * 0.45, p.r * 2, p.r * 0.9);
       else { ctx.beginPath(); ctx.arc(0, 0, p.r * 0.72, 0, TAU); ctx.fill(); }
       ctx.restore();
@@ -155,7 +187,41 @@
     b.squash = Math.max(0, b.squash - dt * 7);
     b.flash = Math.max(0, b.flash - dt * 5);
     b.trail.push({ x: b.x, y: b.y });
-    if (b.trail.length > 20) b.trail.shift();
+    if (b.trail.length > PERF.trailMax) b.trail.shift();
+  }
+
+  // Спрайт шарика кэшируется по оттенку: градиент + блик + мягкое свечение
+  // запечены в картинку. Раньше на каждый шарик каждый кадр создавался
+  // radial-градиент и рисовался shadowBlur — главный пожиратель в эффектах
+  // с десятками шариков.
+  const ballSprites = new Map();
+  function ballSprite(hue) {
+    const key = Math.round(((hue % 360) + 360) % 360 / 6); // бакеты по 6 градусов
+    let cv = ballSprites.get(key);
+    if (cv) return cv;
+    const h = key * 6, S = 160, c = S / 2, R = 52; // R — радиус тела, остальное свечение
+    cv = document.createElement('canvas'); cv.width = S; cv.height = S;
+    const g2 = cv.getContext('2d');
+    const glow = g2.createRadialGradient(c, c, R * 0.7, c, c, c);
+    glow.addColorStop(0, hsl(h, 100, 62, 0.55));
+    glow.addColorStop(0.55, hsl(h, 100, 58, 0.18));
+    glow.addColorStop(1, hsl(h, 100, 55, 0));
+    g2.fillStyle = glow; g2.fillRect(0, 0, S, S);
+    const body = g2.createRadialGradient(c - R * 0.38, c - R * 0.42, R * 0.12, c, c, R);
+    body.addColorStop(0, '#ffffff');
+    body.addColorStop(0.32, hsl(h, 100, 72));
+    body.addColorStop(1, hsl(h, 96, 48));
+    g2.beginPath(); g2.arc(c, c, R, 0, TAU); g2.fillStyle = body; g2.fill();
+    g2.beginPath(); g2.arc(c - R * 0.36, c - R * 0.42, R * 0.2, 0, TAU);
+    g2.fillStyle = 'rgba(255,255,255,0.95)'; g2.fill();
+    if (ballSprites.size > 80) ballSprites.clear();
+    ballSprites.set(key, cv);
+    return cv;
+  }
+
+  function drawSpriteBall(ctx, px, py, r, hue) {
+    const d = r * 160 / 52;
+    ctx.drawImage(ballSprite(hue), px - d / 2, py - d / 2, d, d);
   }
 
   function drawBall(ctx, b, withTrail) {
@@ -164,7 +230,8 @@
     ctx.save();
     ctx.globalAlpha = alpha;
     if (withTrail !== false && b.trail.length > 2) {
-      for (let i = 0; i < b.trail.length; i++) {
+      const step = PERF.trailMax > 12 ? 1 : 2; // в предпросмотре точки реже
+      for (let i = 0; i < b.trail.length; i += step) {
         const p = b.trail[i];
         const k = i / b.trail.length;
         ctx.beginPath();
@@ -174,29 +241,29 @@
       }
     }
     const sq = b.squash * 0.34;
-    ctx.save();
     ctx.translate(b.x, b.y);
     ctx.rotate(b.squashAng);
     ctx.scale(1 - sq, 1 + sq * 0.72);
-    ctx.shadowColor = hsl(b.hue, 100, 62, 0.95);
-    ctx.shadowBlur = 26 + b.flash * 34;
-    const g = ctx.createRadialGradient(-b.r * 0.38, -b.r * 0.42, b.r * 0.12, 0, 0, b.r);
-    g.addColorStop(0, '#ffffff');
-    g.addColorStop(0.32, hsl(b.hue, 100, 72 + b.flash * 18));
-    g.addColorStop(1, hsl(b.hue, 96, 48));
-    ctx.beginPath(); ctx.arc(0, 0, b.r, 0, TAU);
-    ctx.fillStyle = g; ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.beginPath();
-    ctx.arc(-b.r * 0.36, -b.r * 0.42, b.r * 0.2, 0, TAU);
-    ctx.fillStyle = 'rgba(255,255,255,0.95)'; ctx.fill();
-    ctx.restore();
+    // спрайт 160px, тело радиусом 52: масштаб под радиус шарика
+    const d = b.r * 160 / 52;
+    if (PERF.glowScale > 0) {
+      ctx.drawImage(ballSprite(b.hue), -d / 2, -d / 2, d, d);
+    } else {
+      // быстрый режим: тело без свечения, спрайт обрезан по телу
+      const body = b.r * 2;
+      ctx.drawImage(ballSprite(b.hue), 28, 28, 104, 104, -body / 2, -body / 2, body, body);
+    }
+    if (b.flash > 0.03) {
+      ctx.beginPath(); ctx.arc(0, 0, b.r, 0, TAU);
+      ctx.fillStyle = `rgba(255,255,255,${(b.flash * 0.45).toFixed(3)})`; ctx.fill();
+    }
     ctx.restore();
   }
 
   // Мягкий лимит шариков: при переполнении самые старые растворяются,
   // поток рождений не останавливается никогда.
   function recycleBalls(st, cap) {
+    cap = Math.max(14, Math.round(cap * PERF.ballScale));
     const alive = st.balls.filter(b => !b.fading);
     if (alive.length > cap) {
       alive.sort((a, b) => b.age - a.age)
@@ -213,11 +280,21 @@
     ctx.save();
     ctx.beginPath();
     ctx.arc(cx, cy, R, gapAng + gapHalf, gapAng - gapHalf + TAU);
-    ctx.strokeStyle = color;
-    ctx.lineWidth = width;
     ctx.lineCap = 'round';
-    if (glow) { ctx.shadowColor = color; ctx.shadowBlur = glow; }
-    ctx.stroke();
+    if (glow && PERF.glowScale >= 1) {
+      ctx.strokeStyle = color; ctx.lineWidth = width;
+      ctx.shadowColor = color; ctx.shadowBlur = glow;
+      ctx.stroke();
+    } else {
+      if (glow) { // дешёвое свечение: широкая прозрачная линия под основной
+        ctx.strokeStyle = color; ctx.lineWidth = width * 2.6;
+        ctx.globalAlpha = 0.16; ctx.stroke(); ctx.globalAlpha = 1;
+        ctx.beginPath();
+        ctx.arc(cx, cy, R, gapAng + gapHalf, gapAng - gapHalf + TAU);
+      }
+      ctx.strokeStyle = color; ctx.lineWidth = width;
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
@@ -400,7 +477,7 @@
     ctx.beginPath();
     ctx.arc(cx, cy, R, st.gate - gateHalf, st.gate + gateHalf);
     ctx.strokeStyle = '#22ff88'; ctx.lineWidth = 17; ctx.lineCap = 'round';
-    ctx.shadowColor = '#22ff88'; ctx.shadowBlur = 30;
+    ctx.shadowColor = '#22ff88'; ctx.shadowBlur = (30) * PERF.glowScale;
     ctx.stroke();
     ctx.restore();
     const gx = cx + Math.cos(st.gate) * (R + 44), gy = cy + Math.sin(st.gate) * (R + 44);
@@ -498,7 +575,7 @@
         ctx.save();
         ctx.strokeStyle = hsl(seg.hue, 100, 60);
         ctx.lineWidth = 13; ctx.lineCap = 'round';
-        ctx.shadowColor = hsl(seg.hue, 100, 60); ctx.shadowBlur = 22;
+        ctx.shadowColor = hsl(seg.hue, 100, 60); ctx.shadowBlur = (22) * PERF.glowScale;
         ctx.beginPath(); ctx.moveTo(sx + 8, row.y); ctx.lineTo(ex - 8, row.y); ctx.stroke();
         ctx.restore();
         bigCounter(ctx, (sx + ex) / 2, row.y - 40, String(seg.mult), hsl(seg.hue, 100, 68), 52);
@@ -574,7 +651,7 @@
 
     ctx.save();
     ctx.strokeStyle = rgba(s.color2, 0.9); ctx.lineWidth = 8;
-    ctx.shadowColor = s.color2; ctx.shadowBlur = 18;
+    ctx.shadowColor = s.color2; ctx.shadowBlur = (18) * PERF.glowScale;
     roundRectPath(ctx, ax, ay, aw, ah, 42); ctx.stroke();
     ctx.restore();
     st.balls.forEach((b, i) => drawBall(ctx, b, i < 30));
@@ -772,7 +849,7 @@
       ctx.arc(cx, cy, R0, a0 + 0.025, a0 + TAU / SEG - 0.025);
       ctx.strokeStyle = hsl(hue, 100, st.segs[i] >= 2 ? 60 : 56);
       ctx.lineWidth = 15; ctx.lineCap = 'round';
-      ctx.shadowColor = hsl(hue, 100, 60); ctx.shadowBlur = 16;
+      ctx.shadowColor = hsl(hue, 100, 60); ctx.shadowBlur = (16) * PERF.glowScale;
       ctx.stroke();
       ctx.restore();
     }
@@ -879,7 +956,7 @@
     }
     ctx.save();
     ctx.strokeStyle = rgba(s.color2, 0.85); ctx.lineWidth = 7;
-    ctx.shadowColor = s.color2; ctx.shadowBlur = 16;
+    ctx.shadowColor = s.color2; ctx.shadowBlur = (16) * PERF.glowScale;
     roundRectPath(ctx, ax, ay, aw, ah, 42); ctx.stroke();
     ctx.restore();
     // линии паутины
@@ -893,7 +970,7 @@
       ctx.lineTo(pts[i].x, pts[i].y);
       ctx.strokeStyle = hsl(pts[i].hue, 100, 64, 0.16 + a * 0.8);
       ctx.lineWidth = 2.5 + a * 3.5;
-      ctx.shadowColor = hsl(pts[i].hue, 100, 62, a); ctx.shadowBlur = 8;
+      ctx.shadowColor = hsl(pts[i].hue, 100, 62, a); ctx.shadowBlur = (8) * PERF.glowScale;
       ctx.stroke();
       if (i >= 6) { // хорды через несколько точек — геометрическая паутина
         ctx.beginPath();
@@ -949,7 +1026,7 @@
           for (let ox = -rad; ox <= rad; ox++) {
             if (ox * ox + oy * oy > rad * rad + 1) continue;
             const px = (gx + ox) * cell, py = (gy + oy) * cell;
-            if (Math.hypot(px, py) < R - 6) st.cells.set((gx + ox) + ':' + (gy + oy), st.ball.hue);
+            if (Math.hypot(px, py) < R - 6) st.cells.set((gx + ox + 64) * 128 + (gy + oy + 64), st.ball.hue);
           }
         }
       }
@@ -973,7 +1050,7 @@
     ctx.save();
     ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.clip();
     st.cells.forEach((hue, key) => {
-      const [gx, gy] = key.split(':').map(Number);
+      const gx = Math.floor(key / 128) - 64, gy = (key % 128) - 64;
       ctx.beginPath();
       ctx.arc(cx + gx * cell, cy + gy * cell, cell * 0.72, 0, TAU);
       ctx.fillStyle = hsl(hue, 96, 56, 0.92);
@@ -1030,7 +1107,7 @@
         b.x = px; b.y = py;
         b.flash = Math.max(0, b.flash - dt * 4);
         b.trail.push({ x: px, y: py });
-        if (b.trail.length > 20) b.trail.shift();
+        if (b.trail.length > PERF.trailMax) b.trail.shift();
       });
     }
 
@@ -1044,7 +1121,7 @@
       ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1);
       ctx.strokeStyle = hsl(p1 * 360, 100, 60, 0.85);
       ctx.lineWidth = 13;
-      ctx.shadowColor = hsl(p1 * 360, 100, 60); ctx.shadowBlur = 12;
+      ctx.shadowColor = hsl(p1 * 360, 100, 60); ctx.shadowBlur = (12) * PERF.glowScale;
       ctx.stroke();
     }
     ctx.restore();
@@ -1055,7 +1132,7 @@
       ctx.beginPath(); ctx.arc(gx, gy, 34, 0, TAU);
       ctx.fillStyle = 'rgba(0,0,0,0.72)'; ctx.fill();
       ctx.strokeStyle = hsl(hue, 100, 62); ctx.lineWidth = 5;
-      ctx.shadowColor = hsl(hue, 100, 62); ctx.shadowBlur = 16;
+      ctx.shadowColor = hsl(hue, 100, 62); ctx.shadowBlur = (16) * PERF.glowScale;
       ctx.stroke();
       ctx.restore();
       bigCounter(ctx, gx, gy, label, hsl(hue, 100, 72), 34);
@@ -1064,7 +1141,7 @@
     ctx.save();
     ctx.beginPath(); ctx.arc(cx, cy, 30 + Math.sin(t * 5) * 4, 0, TAU);
     ctx.fillStyle = '#ffffff';
-    ctx.shadowColor = '#ffffff'; ctx.shadowBlur = 42;
+    ctx.shadowColor = '#ffffff'; ctx.shadowBlur = (42) * PERF.glowScale;
     ctx.fill();
     ctx.restore();
 
@@ -1205,7 +1282,7 @@
         b.x = px; b.y = py;
         if (b.p >= 0) {
           b.trail.push({ x: px, y: py });
-          if (b.trail.length > 18) b.trail.shift();
+          if (b.trail.length > PERF.trailMax) b.trail.shift();
         } else {
           b.trail.length = 0;
         }
@@ -1233,7 +1310,7 @@
       ctx.lineWidth = width;
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
-      if (blur) { ctx.shadowColor = 'rgba(255,255,255,0.85)'; ctx.shadowBlur = blur; }
+      if (blur) { ctx.shadowColor = 'rgba(255,255,255,0.85)'; ctx.shadowBlur = (blur) * PERF.glowScale; }
       ctx.stroke();
       ctx.restore();
     };
@@ -1246,7 +1323,7 @@
     ctx.beginPath(); ctx.arc(sx, sy, 13 + Math.sin(t * 4) * 1.5, 0, TAU);
     ctx.strokeStyle = 'rgba(255,255,255,0.78)';
     ctx.lineWidth = 4;
-    ctx.shadowColor = '#ffffff'; ctx.shadowBlur = 14;
+    ctx.shadowColor = '#ffffff'; ctx.shadowBlur = (14) * PERF.glowScale;
     ctx.stroke();
     ctx.restore();
 
@@ -1257,7 +1334,7 @@
     ctx.fillStyle = 'rgba(0,0,0,0.78)'; ctx.fill();
     ctx.strokeStyle = hsl(gateHue, 100, 68);
     ctx.lineWidth = 6;
-    ctx.shadowColor = hsl(gateHue, 100, 62); ctx.shadowBlur = 26;
+    ctx.shadowColor = hsl(gateHue, 100, 62); ctx.shadowBlur = (26) * PERF.glowScale;
     ctx.stroke();
     ctx.shadowBlur = 0;
     for (let i = 0; i < mult; i++) {
@@ -1284,7 +1361,7 @@
     metal.addColorStop(0.78, '#6b7280');
     metal.addColorStop(1, '#374151');
     ctx.shadowColor = 'rgba(0,0,0,0.72)';
-    ctx.shadowBlur = 18;
+    ctx.shadowBlur = (18) * PERF.glowScale;
     ctx.shadowOffsetY = 7;
     ctx.fillStyle = metal;
     ctx.beginPath();
@@ -1338,7 +1415,7 @@
     ctx.fillStyle = hub; ctx.fill();
     ctx.strokeStyle = 'rgba(255,255,255,0.72)';
     ctx.lineWidth = 3;
-    ctx.shadowColor = 'rgba(255,255,255,0.55)'; ctx.shadowBlur = 16;
+    ctx.shadowColor = 'rgba(255,255,255,0.55)'; ctx.shadowBlur = (16) * PERF.glowScale;
     ctx.stroke();
     ctx.restore();
     bigCounter(ctx, cx, cy + 1, String(alive), '#ffffff', alive >= 100 ? 34 : 44);
@@ -1352,17 +1429,21 @@
     }));
     const rows = 8, cols = 9;
     const topY = y + 170, botY = y + h - 128;
-    const pegs = [];
-    for (let r = 0; r < rows; r++) {
+    if (!st.pegs) {
+      st.pegs = [];
+      for (let r = 0; r < rows; r++) {
       const n = cols - (r % 2);
       for (let c = 0; c < n; c++) {
-        pegs.push({
+        st.pegs.push({
           x: x + w * (0.5 + (c - (n - 1) / 2) * 0.105),
           y: topY + (botY - topY) * r / (rows - 1),
           hue: (r * 45 + c * 22) % 360, flash: 0,
         });
+        }
       }
     }
+    const pegs = st.pegs;
+    if (dt > 0) pegs.forEach(p => { p.flash = Math.max(0, p.flash - dt * 4); });
     const bins = [10, 2, 5, 0, 5, 2, 10];
     const binW = (w - 80) / bins.length;
 
@@ -1413,7 +1494,7 @@
       ctx.save();
       ctx.beginPath(); ctx.arc(peg.x, peg.y, 11 + peg.flash * 4, 0, TAU);
       ctx.fillStyle = hsl(peg.hue, 100, 62 + peg.flash * 22);
-      ctx.shadowColor = hsl(peg.hue, 100, 62); ctx.shadowBlur = 14 + peg.flash * 22;
+      ctx.shadowColor = hsl(peg.hue, 100, 62); ctx.shadowBlur = (14 + peg.flash * 22) * PERF.glowScale;
       ctx.fill();
       ctx.restore();
       peg.flash = Math.max(0, peg.flash - dt * 5);
@@ -1425,7 +1506,7 @@
       const hue = mult >= 10 ? 45 : mult >= 5 ? 320 : mult >= 2 ? 160 : 0;
       ctx.save();
       ctx.fillStyle = hsl(hue, 92, 30 + flash * 30, 0.92);
-      ctx.shadowColor = hsl(hue, 100, 60); ctx.shadowBlur = 12 + flash * 30;
+      ctx.shadowColor = hsl(hue, 100, 60); ctx.shadowBlur = (12 + flash * 30) * PERF.glowScale;
       roundRectPath(ctx, bx + 5, y + h - 100, binW - 10, 82, 16);
       ctx.fill();
       ctx.restore();
@@ -1484,7 +1565,7 @@
       ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1);
       ctx.strokeStyle = hsl(st.hue + p1 * 57, 100, 64, 0.9);
       ctx.lineWidth = 7;
-      ctx.shadowColor = hsl(st.hue + p1 * 57, 100, 62); ctx.shadowBlur = 14;
+      ctx.shadowColor = hsl(st.hue + p1 * 57, 100, 62); ctx.shadowBlur = (14) * PERF.glowScale;
       ctx.stroke();
     }
     ctx.restore();
@@ -1496,7 +1577,7 @@
       ctx.beginPath();
       ctx.arc(px, py, 4 + 17 * s.size * k, 0, TAU);
       ctx.fillStyle = hsl(st.hue + headP * 57, 100, 70, k * 0.85);
-      ctx.shadowColor = hsl(st.hue, 100, 65); ctx.shadowBlur = i === 0 ? 34 : 10;
+      ctx.shadowColor = hsl(st.hue, 100, 65); ctx.shadowBlur = (i === 0 ? 34 : 10) * PERF.glowScale;
       ctx.fill();
     }
     ctx.shadowBlur = 0;
@@ -1525,7 +1606,7 @@
     ctx.save();
     ctx.strokeStyle = 'rgba(255,255,255,0.75)';
     ctx.lineWidth = 8; ctx.lineCap = 'round';
-    ctx.shadowColor = '#ffffff'; ctx.shadowBlur = 12;
+    ctx.shadowColor = '#ffffff'; ctx.shadowBlur = (12) * PERF.glowScale;
     ctx.beginPath(); ctx.moveTo(x + 50, topY); ctx.lineTo(x + w - 50, topY); ctx.stroke();
     ctx.restore();
     for (let i = 0; i < n; i++) {
@@ -1553,15 +1634,7 @@
       ctx.restore();
       // шарик
       const r = (17 + speedK * 5) * s.size;
-      ctx.save();
-      ctx.shadowColor = hsl(hue, 100, 62); ctx.shadowBlur = 24 + speedK * 22;
-      const g = ctx.createRadialGradient(bx - r * 0.38, by - r * 0.42, r * 0.12, bx, by, r);
-      g.addColorStop(0, '#ffffff');
-      g.addColorStop(0.35, hsl(hue, 100, 72));
-      g.addColorStop(1, hsl(hue, 96, 48));
-      ctx.beginPath(); ctx.arc(bx, by, r, 0, TAU);
-      ctx.fillStyle = g; ctx.fill();
-      ctx.restore();
+      drawSpriteBall(ctx, bx, by, r, hue);
       // точка крепления
       ctx.beginPath(); ctx.arc(px, topY, 7, 0, TAU);
       ctx.fillStyle = '#ffffff'; ctx.fill();
@@ -1570,6 +1643,7 @@
     bigCounter(ctx, x + w / 2, y + h - 52, String(st.cycles), '#ffffff', 54);
   }
 
+  const BLACK_AFTER = [0, 1, 3, 4, 5, 7, 8, 10, 11, 12];
   /* ================= 15. Пианино ================= */
   function piano(ctx, x, y, w, h, t, s) {
     zoneBg(ctx, x, y, w, h, s);
@@ -1605,34 +1679,35 @@
       st.ball.x = bx;
       st.ball.y = keyTop - 26 - arc;
       st.ball.trail.push({ x: bx, y: st.ball.y });
-      if (st.ball.trail.length > 20) st.ball.trail.shift();
+      if (st.ball.trail.length > PERF.trailMax) st.ball.trail.shift();
       Object.keys(st.press).forEach(k => {
         st.press[k] = Math.max(0, st.press[k] - dt * 3.2);
         if (st.press[k] <= 0) delete st.press[k];
       });
     }
-    // белые клавиши
+    // белые клавиши: градиент один на все ненажатые, нажатая — плоский цвет
+    if (!st.keyGrad || st.keyGradTop !== keyTop) {
+      const g = ctx.createLinearGradient(0, keyTop, 0, keyTop + keyH);
+      g.addColorStop(0, '#f8fafc'); g.addColorStop(1, '#cbd5e1');
+      st.keyGrad = g; st.keyGradTop = keyTop;
+    }
     for (let i = 0; i < KEYS; i++) {
       const press = st.press[i] || 0;
       const kx = x + 40 + i * kw;
       ctx.save();
-      const g = ctx.createLinearGradient(0, keyTop, 0, keyTop + keyH);
-      g.addColorStop(0, press > 0 ? hsl(i * 26, 100, 78) : '#f8fafc');
-      g.addColorStop(1, press > 0 ? hsl(i * 26, 96, 58) : '#cbd5e1');
-      ctx.fillStyle = g;
+      ctx.fillStyle = press > 0 ? hsl(i * 26, 100, 70) : st.keyGrad;
       ctx.shadowColor = press > 0 ? hsl(i * 26, 100, 62) : 'rgba(0,0,0,0.5)';
-      ctx.shadowBlur = press > 0 ? 34 : 8;
+      ctx.shadowBlur = (press > 0 ? 34 : 8) * PERF.glowScale;
       roundRectPath(ctx, kx + 3, keyTop + press * 12, kw - 6, keyH - press * 12, 14);
       ctx.fill();
       ctx.restore();
     }
     // чёрные клавиши (паттерн 2-3)
-    const blackAfter = [0, 1, 3, 4, 5, 7, 8, 10, 11, 12];
-    blackAfter.forEach(i => {
+    BLACK_AFTER.forEach(i => {
       const kx = x + 40 + (i + 1) * kw;
       ctx.save();
       ctx.fillStyle = '#111827';
-      ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 10;
+      ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = (10) * PERF.glowScale;
       roundRectPath(ctx, kx - kw * 0.3, keyTop, kw * 0.6, keyH * 0.58, 10);
       ctx.fill();
       ctx.restore();
@@ -1700,7 +1775,7 @@
         ctx.strokeStyle = hsl(hue, 100, 60, 0.30 + (5 - ring) * 0.11);
         ctx.lineWidth = 13 - ring;
         ctx.lineCap = 'round';
-        ctx.shadowColor = hsl(hue, 100, 60); ctx.shadowBlur = 18;
+        ctx.shadowColor = hsl(hue, 100, 60); ctx.shadowBlur = (18) * PERF.glowScale;
         ctx.stroke();
         ctx.restore();
       }
@@ -1711,7 +1786,7 @@
     ctx.beginPath(); ctx.arc(cx, cy, coreR * 1.24, 0, TAU);
     ctx.strokeStyle = hsl(42, 100, 66 + st.flash * 22);
     ctx.lineWidth = 7;
-    ctx.shadowColor = hsl(42, 100, 62); ctx.shadowBlur = 36 + st.flash * 50;
+    ctx.shadowColor = hsl(42, 100, 62); ctx.shadowBlur = (36 + st.flash * 50) * PERF.glowScale;
     ctx.stroke();
     ctx.beginPath(); ctx.arc(cx, cy, coreR, 0, TAU);
     ctx.fillStyle = '#000000';
@@ -1778,21 +1853,13 @@
     // арена
     ctx.save();
     ctx.strokeStyle = rgba(s.color2, 0.8); ctx.lineWidth = 7;
-    ctx.shadowColor = s.color2; ctx.shadowBlur = 16;
+    ctx.shadowColor = s.color2; ctx.shadowBlur = (16) * PERF.glowScale;
     roundRectPath(ctx, ax, ay, aw, ah, 42); ctx.stroke();
     ctx.restore();
     // еда
     st.foods.forEach(f => {
       const r = 15 + Math.sin(f.pulse) * 4;
-      ctx.save();
-      ctx.shadowColor = hsl(f.hue, 100, 62); ctx.shadowBlur = 26;
-      const g = ctx.createRadialGradient(f.x - 5, f.y - 6, 2, f.x, f.y, r);
-      g.addColorStop(0, '#ffffff');
-      g.addColorStop(0.4, hsl(f.hue, 100, 70));
-      g.addColorStop(1, hsl(f.hue, 96, 50));
-      ctx.beginPath(); ctx.arc(f.x, f.y, r, 0, TAU);
-      ctx.fillStyle = g; ctx.fill();
-      ctx.restore();
+      drawSpriteBall(ctx, f.x, f.y, r, f.hue);
     });
     // тело: шарики по истории траектории через равные расстояния, от хвоста к голове
     const bodyPts = [];
@@ -1810,15 +1877,7 @@
       const k = 1 - i / Math.max(1, st.len);
       const r = (9 + 15 * k) * s.size;
       const hue = (st.hue + i * 7) % 360;
-      ctx.save();
-      ctx.shadowColor = hsl(hue, 100, 62); ctx.shadowBlur = i === 0 ? 30 : 14;
-      const g = ctx.createRadialGradient(p.x - r * 0.38, p.y - r * 0.42, r * 0.12, p.x, p.y, r);
-      g.addColorStop(0, '#ffffff');
-      g.addColorStop(0.35, hsl(hue, 100, 72));
-      g.addColorStop(1, hsl(hue, 96, 48));
-      ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, TAU);
-      ctx.fillStyle = g; ctx.fill();
-      ctx.restore();
+      drawSpriteBall(ctx, p.x, p.y, r, hue);
       if (i === 0) {
         // глаза
         const ex = Math.cos(st.head.ang), ey = Math.sin(st.head.ang);
@@ -1970,7 +2029,7 @@
         ctx.beginPath(); ctx.arc(px, y + h - 118, 11, 0, TAU);
         ctx.fillStyle = k < r.escaped ? hsl(r.hue, 100, 62) : 'rgba(255,255,255,0.18)';
         ctx.shadowColor = hsl(r.hue, 100, 62);
-        ctx.shadowBlur = k < r.escaped ? 16 : 0;
+        ctx.shadowBlur = (k < r.escaped ? 16 : 0) * PERF.glowScale;
         ctx.fill();
         ctx.shadowBlur = 0;
       }
@@ -1989,7 +2048,7 @@
       ctx.beginPath(); ctx.arc(wx, y + 122, 86 + Math.sin(t * 14) * 7, 0, TAU);
       ctx.strokeStyle = hsl(st.racers[st.winner].hue, 100, 68);
       ctx.lineWidth = 8;
-      ctx.shadowColor = hsl(st.racers[st.winner].hue, 100, 62); ctx.shadowBlur = 34;
+      ctx.shadowColor = hsl(st.racers[st.winner].hue, 100, 62); ctx.shadowBlur = (34) * PERF.glowScale;
       ctx.stroke();
       ctx.restore();
     }
@@ -2024,6 +2083,7 @@
       fx.draw(ctx, x, y, w, h, t, s, progress);
       ctx.restore();
     },
+    setPerf,
     // сброс состояния всех эффектов: офлайн-экспорт стартует детерминированно с нуля
     reset() {
       for (const id in states) delete states[id];

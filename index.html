@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Shorts Залипалки — редактор</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
-<link rel="stylesheet" href="style.css?v=9">
+<link rel="stylesheet" href="style.css?v=10">
 </head>
 <body>
 <header class="topbar">
@@ -88,7 +88,7 @@
   <!-- ЦЕНТР -->
   <section class="stage">
     <div class="phone" id="phoneWrap">
-      <canvas id="canvas" width="1080" height="1920"></canvas>
+      <canvas id="canvas" width="540" height="960"></canvas>
       <div id="emptyHint" class="empty-hint">Кидай видео слева 👈<br><small>1080×1920 · Shorts</small></div>
     </div>
     <div class="stage-info">
@@ -121,6 +121,14 @@
       </section>
       <section class="card" id="effectSettings">
         <h2>Настройки эффекта</h2>
+        <label class="fld"><span>Качество предпросмотра</span>
+          <select id="previewQuality">
+            <option value="fast">Быстро (360×640, 30 fps)</option>
+            <option value="balanced" selected>Сбалансированно (540×960, 30 fps)</option>
+            <option value="quality">Качество (810×1440, 60 fps)</option>
+          </select>
+        </label>
+        <p class="hint">Предпросмотр уменьшен, чтобы не грузить компьютер. Экспорт всегда в полном 1080×1920. Если кадр тяжёлый, разрешение предпросмотра само просядет ещё.</p>
         <label class="fld"><span>Высота зоны <b id="zoneVal">40%</b></span></label>
         <input type="range" id="zoneH" min="20" max="60" value="40">
         <label class="fld"><span><span id="countLabel">Количество колец / шариков</span> <b id="countVal">40</b></span></label>
@@ -233,7 +241,7 @@
 <div id="saveResult" class="save-result" hidden></div>
 <div id="toast" class="toast" hidden></div>
 
-<script src="effects.js?v=9"></script>
-<script src="app.js?v=9"></script>
+<script src="effects.js?v=10"></script>
+<script src="app.js?v=10"></script>
 </body>
 </html>

@@ -22,6 +22,7 @@
     watermark: '',
     safeZones: false,
     soundOn: true, soundVol: 35, soundSet: 'soft',
+    previewQuality: 'balanced', // fast | balanced | quality, экспорт всегда 1080×1920
     mutateOn: true, mutateEvery: 30,
     banners: [],        // {id,name,kind,el,url,x,y,w,opacity,start,end}
     exporting: false,
@@ -52,6 +53,34 @@
     { name: '🚫 Без залипалки', sub: 'видео на весь экран', apply: { effectOn: false } },
   ];
 
+  /* ---------- качество предпросмотра ----------
+     Раньше предпросмотр рисовался в полном 1080×1920 на каждый rAF (60 fps)
+     плюс blur(46px) по всему кадру и shadowBlur на каждом шарике — ноутбук
+     вешался. Теперь предпросмотр уменьшен и ограничен по fps, glow/частицы
+     урезаны через FX.setPerf, а экспорт всегда в полном 1080×1920.
+     Дополнительно адаптив: если кадр дорогой, разрешение само проседает. */
+  const PREVIEW_QUALITY = {
+    fast:     { scale: 1 / 3, fps: 30, perf: { glowScale: 0,    particleCap: 120, particleScale: 0.45, trailMax: 6,  ballScale: 0.55 } },
+    balanced: { scale: 0.5,   fps: 30, perf: { glowScale: 0.45, particleCap: 260, particleScale: 0.7,  trailMax: 9,  ballScale: 0.75 } },
+    quality:  { scale: 0.75,  fps: 60, perf: { glowScale: 1,    particleCap: 500, particleScale: 1,    trailMax: 16, ballScale: 1 } },
+  };
+  let dynScale = 1;          // адаптивный множитель 0.55..1 поверх качества
+  let frameEmaMs = 8;        // скользящее среднее времени отрисовки кадра
+  let framesSinceAdapt = 0;
+  function previewScale() {
+    return PREVIEW_QUALITY[state.previewQuality].scale * dynScale;
+  }
+  function applyPreviewSize() {
+    const sc = previewScale();
+    const w = Math.round(W * sc), h = Math.round(H * sc);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    window.FX.setPerf(PREVIEW_QUALITY[state.previewQuality].perf);
+  }
+  function applyFullSize() {
+    if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+    window.FX.setPerf(null); // экспорт: полный glow, частицы и трейлы
+  }
+
   /* ---------- утилиты ---------- */
   function toast(msg, ms) {
     const el = $('toast');
@@ -71,7 +100,7 @@
   /* ---------- настройки: сохранение ---------- */
   const SETTING_KEYS = ['effectOn','effect','zoneH','count','spiralMult','speed','size','zoneAlpha','color1','color2','fxBg',
     'bgMode','bgColor','vidScale','vidX','vidY','fitMode','title','titleSize','titleColor','titleBg','titleBgOn','watermark',
-    'soundOn','soundVol','soundSet','mutateOn','mutateEvery'];
+    'soundOn','soundVol','soundSet','mutateOn','mutateEvery','previewQuality'];
   function collectSettings() {
     const o = {};
     SETTING_KEYS.forEach(k => { o[k] = state[k]; });
@@ -83,6 +112,7 @@
     if (!o) return;
     SETTING_KEYS.forEach(k => { if (o[k] !== undefined) state[k] = o[k]; });
     state.spiralMult = Math.max(2, Math.min(10, Math.round(state.spiralMult) || 3));
+    if (!PREVIEW_QUALITY[state.previewQuality]) state.previewQuality = 'balanced';
     // старые пресеты могли ссылаться на удалённые эффекты
     if (!window.FX.list.some(f => f.id === state.effect)) state.effect = 'ring-escape';
     if (o.expFps) $('expFps').value = o.expFps;
@@ -163,6 +193,7 @@
     const slider = $('fxCount');
     if (state.effect === 'spiral-multiply') {
       state.spiralMult = Math.max(2, Math.min(10, Math.round(state.spiralMult) || 3));
+    if (!PREVIEW_QUALITY[state.previewQuality]) state.previewQuality = 'balanced';
       $('countLabel').textContent = 'Множитель';
       slider.min = 2; slider.max = 10; slider.step = 1;
       slider.value = state.spiralMult;
@@ -197,6 +228,8 @@
     $('soundSet').value = state.soundSet;
     $('mutateOn').checked = state.mutateOn;
     $('mutateEvery').value = String(state.mutateEvery);
+    $('previewQuality').value = state.previewQuality;
+    if (!state.exporting) applyPreviewSize();
     buildEffectsGrid();
   }
 
@@ -314,7 +347,7 @@
       const d = document.createElement('div');
       d.className = 'banner-item' + (b.id === selectedBanner ? ' selected' : '');
       const thumb = b.kind === 'video'
-        ? `<video src="${b.url}" muted loop autoplay playsinline></video>`
+        ? `<video src="${b.url}" muted playsinline preload="metadata"></video>`
         : `<img src="${b.url}" alt="">`;
       d.innerHTML = `
         <div class="banner-head">${thumb}<span class="nm"></span><button title="Удалить">✕</button></div>
@@ -334,6 +367,7 @@
       d.onclick = () => { selectedBanner = b.id; renderBanners(); };
       d.querySelector('.banner-head button').onclick = e => {
         e.stopPropagation();
+        if (b.kind === 'video') { b.el.pause(); b.el.removeAttribute('src'); b.el.load(); }
         URL.revokeObjectURL(b.url);
         state.banners = state.banners.filter(x => x.id !== b.id);
         renderBanners();
@@ -566,7 +600,12 @@
   // src (офлайн-экспорт): {w, h, t, progress, drawTo(ctx,dx,dy,dw,dh), bannerDrawables}
   // без src кадр берётся из предпросмотра (video + текущее время)
   const blurCanvas = document.createElement('canvas');
+  let blurKey = '';
   function drawFrame(forExport, src) {
+    // предпросмотр рисуем в уменьшенном разрешении (координаты логические
+    // 1080×1920, канва физически меньше), экспорт — 1:1
+    const rs = (src || forExport) ? 1 : previewScale();
+    ctx.setTransform(rs, 0, 0, rs, 0, 0);
     const zonePx = state.effectOn ? Math.round(H * state.zoneH / 100) : 0;
     const vidH = H - zonePx;
     // фон
@@ -581,27 +620,27 @@
     };
     if (hasVideo) {
       if (state.bgMode === 'blur') {
-        if (src) {
-          // офлайн: блюр через даунскейл — визуально тот же, в разы дешевле ctx.filter
-          const bw = 144, bh = Math.max(2, Math.round(bw * vidH / W));
-          if (blurCanvas.width !== bw || blurCanvas.height !== bh) {
-            blurCanvas.width = bw; blurCanvas.height = bh;
-          }
+        // блюр через даунскейл в 144px и обратно: визуально тот же, что
+        // ctx.filter blur(46px) по полному кадру, но в разы дешевле.
+        // Маленький канвас пересчитываем только когда кадр видео сменился.
+        const bw = 144, bh = Math.max(2, Math.round(bw * vidH / W));
+        const key = src ? 'src' : [state.current, video.currentTime.toFixed(2), vidH].join('|');
+        if (blurCanvas.width !== bw || blurCanvas.height !== bh) {
+          blurCanvas.width = bw; blurCanvas.height = bh; blurKey = '';
+        }
+        if (src || key !== blurKey) {
+          blurKey = key;
           const bc = blurCanvas.getContext('2d');
+          bc.filter = 'brightness(0.62) saturate(1.25)';
           const k = Math.max(bw / vw, bh / vh) * 1.18;
           drawSrc(bc, (bw - vw * k) / 2, (bh - vh * k) / 2, vw * k, vh * k);
-          ctx.save();
-          ctx.filter = 'brightness(0.62) saturate(1.25)';
-          ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = 'high';
-          ctx.drawImage(blurCanvas, 0, 0, W, vidH);
-          ctx.restore();
-        } else {
-          ctx.save();
-          ctx.filter = 'blur(46px) brightness(0.62) saturate(1.25)';
-          drawCover(video, 0, 0, W, vidH, 1.18);
-          ctx.restore();
+          bc.filter = 'none';
         }
+        ctx.save();
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = forExport ? 'high' : 'medium';
+        ctx.drawImage(blurCanvas, 0, 0, W, vidH);
+        ctx.restore();
       } else if (state.bgMode === 'color') {
         ctx.fillStyle = state.bgColor;
         ctx.fillRect(0, 0, W, vidH);
@@ -675,12 +714,6 @@
     }
     if (state.safeZones && !forExport) drawSafeZones();
   }
-  function drawCover(src, x, y, w, h, zoom) {
-    const vw = src.videoWidth, vh = src.videoHeight;
-    const k = Math.max(w / vw, h / vh) * (zoom || 1);
-    const dw = vw * k, dh = vh * k;
-    ctx.drawImage(src, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
-  }
   function drawTitle() {
     const text = state.title.trim();
     ctx.save();
@@ -747,23 +780,43 @@
     ctx.restore();
   }
 
+  let lastRenderTs = 0, lastDomSync = 0;
   function loop(ts) {
-    const dt = Math.min(0.05, (ts - lastTs) / 1000);
-    lastTs = ts;
-    if (state.fastExporting) { requestAnimationFrame(loop); return; }
+    requestAnimationFrame(loop);
+    if (state.fastExporting) { lastRenderTs = ts; return; } // кадр рисует экспорт
+    if (document.hidden) { lastRenderTs = ts; return; }    // скрытая вкладка не рисует
+    const q = PREVIEW_QUALITY[state.previewQuality];
+    const fpsCap = state.exporting ? Math.min(60, +$('expFps').value || 30) : q.fps;
+    // пауза и эффект выключен: кадр статичен, перерисовка 5 раз/сек хватает
+    // чтобы подхватить правки заголовка/баннеров, а не 60
+    const idle = !state.playing && !state.effectOn && !state.exporting;
+    const minGap = idle ? 200 : 1000 / fpsCap;
+    if (ts - lastRenderTs < minGap - 1) return; // пропуск кадра, долг не копим
+    const dt = Math.min(0.05, Math.max(0, (ts - lastRenderTs) / 1000));
+    lastRenderTs = ts;
     stepMutations(dt);
     fxTime += dt * state.speed * mutateSpeedFactor;
-    // зацикливание по обрезке в предпросмотре
     if (!state.exporting && state.playing && duration() && video.currentTime >= trimEndEff() - 0.03) {
       video.currentTime = state.trimStart;
     }
+    const drawT0 = performance.now();
     drawFrame(state.exporting);
-    // синхронизация ползунка
-    if (duration()) {
+    const drawMs = performance.now() - drawT0;
+    // адаптив: дорого — проседаем разрешением, дёшево — возвращаемся
+    if (!state.exporting) {
+      frameEmaMs = frameEmaMs * 0.92 + drawMs * 0.08;
+      if (++framesSinceAdapt >= 90) {
+        framesSinceAdapt = 0;
+        if (frameEmaMs > 26 && dynScale > 0.55) { dynScale = Math.max(0.55, dynScale * 0.8); applyPreviewSize(); }
+        else if (frameEmaMs < 10 && dynScale < 1) { dynScale = Math.min(1, dynScale * 1.18); applyPreviewSize(); }
+      }
+    }
+    // DOM синхронизируем 4 раза/сек, а не каждый кадр
+    if (duration() && ts - lastDomSync > 250) {
+      lastDomSync = ts;
       if (document.activeElement !== $('seek')) $('seek').value = video.currentTime;
       $('timeCur').textContent = fmt(video.currentTime);
     }
-    requestAnimationFrame(loop);
   }
 
   /* ---------- понятное сохранение экспорта ----------
@@ -982,9 +1035,13 @@
 
   function addHistoryEntry(entry) {
     saveState.history.unshift(entry);
-    // blob держим только у последних 8, чтобы не съесть память вкладки
+    // blob держим только у последних экспортов и в пределах ~120 МБ суммарно:
+    // восемь роликов по 30 МБ съели бы четверть гигабайта вкладки
+    let heldBytes = 0;
     saveState.history.forEach((e, i) => {
-      if (i >= 8 && e.blob) { e.blob = null; }
+      if (!e.blob) return;
+      heldBytes += e.blob.size;
+      if (i >= 4 || heldBytes > 120 * 1048576) e.blob = null;
     });
     if (saveState.history.length > 30) saveState.history.length = 30;
     renderExportHistory();
@@ -1019,7 +1076,7 @@
         const open = document.createElement('button');
         open.className = 'btn ghost';
         open.textContent = '▶ Открыть';
-        open.onclick = () => window.open(URL.createObjectURL(e.blob), '_blank');
+        open.onclick = () => { const u = URL.createObjectURL(e.blob); window.open(u, '_blank'); setTimeout(() => URL.revokeObjectURL(u), 60000); };
         const again = document.createElement('button');
         again.className = 'btn ghost';
         again.textContent = '⬇ Скачать снова';
@@ -1089,7 +1146,7 @@
         const open = document.createElement('button');
         open.className = 'btn';
         open.textContent = '▶ Открыть видео';
-        open.onclick = () => window.open(URL.createObjectURL(e.blob), '_blank');
+        open.onclick = () => { const u = URL.createObjectURL(e.blob); window.open(u, '_blank'); setTimeout(() => URL.revokeObjectURL(u), 60000); };
         acts.appendChild(open);
         if (e.status === 'error') {
           const dl = document.createElement('button');
@@ -1276,6 +1333,7 @@
     const mime = pickMime();
     if (!mime) { toast('Браузер не поддерживает запись видео. Нужен Chrome/Edge'); return false; }
     const fps = +$('expFps').value;
+    applyFullSize(); // запись только в 1080×1920, предпросмотр уменьшен
     const stream = canvas.captureStream(fps);
     // звук: микс исходника и синтеза залипалки одной дорожкой
     if ($('expAudio').checked || state.soundOn) {
@@ -1325,6 +1383,7 @@
     rec.stop();
     await done;
     state.exporting = false;
+    applyPreviewSize();
     $('exportBar').hidden = true;
     updateExportButtons();
     if (exportCancel) { q.status = 'отменено'; renderQueue(); toast('Экспорт отменён'); return false; }
@@ -1500,13 +1559,16 @@
         const dec = new ImageDecoder({ data: await b.file.arrayBuffer(), type });
         await dec.tracks.ready;
         const track = dec.tracks.selectedTrack;
-        const count = Math.min((track && track.frameCount) || 1, 900);
+        const count = Math.min((track && track.frameCount) || 1, 300);
         if (count <= 1) { dec.close(); continue; }
         const frames = [];
         let total = 0;
         for (let i = 0; i < count; i++) {
           const { image } = await dec.decode({ frameIndex: i });
-          const bmp = await createImageBitmap(image);
+          // bitmap не крупнее отображаемого размера баннера: полноразмерные
+          // кадры GIF съедали сотни мегабайт
+          const bmp = await createImageBitmap(image, { resizeWidth: Math.min(720, Math.round(b.w)) });
+          if (i % 20 === 19) await new Promise(r => setTimeout(r, 0));
           const dur = Math.max(0.02, (image.duration || 100000) / 1e6);
           image.close();
           frames.push({ bmp, dur });
@@ -1529,13 +1591,19 @@
     return p.frames[p.frames.length - 1].bmp;
   }
 
-  async function mbAudioToBuffer(MB, input) {
+  async function mbAudioToBuffer(MB, input, trimStart, trimEnd) {
     const track = await input.getPrimaryAudioTrack();
     if (!track || !(await track.canDecode())) return null;
     const sink = new MB.AudioSampleSink(track);
     const chunks = [];
-    let sr = 48000, ch = 2, end = 0;
+    let sr = 48000, ch = 2, end = 0, n = 0;
     for await (const s of sink.samples()) {
+      // вне окна тримминга не копим: часовой исходник ради 10 секунд ролика
+      // раньше целиком оседал в памяти
+      if (trimEnd !== undefined && (s.timestamp + s.duration <= trimStart || s.timestamp >= trimEnd)) {
+        s.close(); continue;
+      }
+      if (++n % 200 === 0) await new Promise(r => setTimeout(r, 0));
       sr = s.sampleRate;
       ch = Math.max(1, Math.min(2, s.numberOfChannels));
       const planes = [];
@@ -1544,8 +1612,8 @@
         s.copyTo(arr, { planeIndex: Math.min(c, s.numberOfChannels - 1), format: 'f32-planar' });
         planes.push(arr);
       }
-      chunks.push({ t: s.timestamp, planes });
-      end = Math.max(end, s.timestamp + s.duration);
+      chunks.push({ t: s.timestamp - (trimStart || 0), planes });
+      end = Math.max(end, s.timestamp - (trimStart || 0) + s.duration);
       s.close();
     }
     if (!chunks.length || end <= 0) return null;
@@ -1560,14 +1628,24 @@
     }
     return buf;
   }
-  async function decodeSourceAudio(MB, q, mbInput) {
+  async function decodeSourceAudio(MB, q, mbInput, trimStart, totalDur) {
+    // большой файл: mediabunny с окном тримминга, без arrayBuffer целиком
+    if (mbInput && q.file.size > 64 * 1048576) {
+      try {
+        const buf = await mbAudioToBuffer(MB, mbInput, trimStart, trimStart + totalDur);
+        if (buf) return { buf, offset: 0 };
+      } catch (e) { /* падаем в обычный путь */ }
+    }
     try {
       const data = await q.file.arrayBuffer();
       const tmp = new OfflineAudioContext(1, 1, 48000);
-      return await tmp.decodeAudioData(data);
+      return { buf: await tmp.decodeAudioData(data), offset: trimStart };
     } catch (e) { /* формат не по зубам decodeAudioData — пробуем mediabunny */ }
     if (mbInput) {
-      try { return await mbAudioToBuffer(MB, mbInput); } catch (e) { return null; }
+      try {
+        const buf = await mbAudioToBuffer(MB, mbInput, trimStart, trimStart + totalDur);
+        if (buf) return { buf, offset: 0 };
+      } catch (e) { return null; }
     }
     return null;
   }
@@ -1584,14 +1662,14 @@
     comp.connect(off.destination);
     let hasAny = false;
     if (wantSource) {
-      const srcBuf = await decodeSourceAudio(MB, q, mbInput);
-      if (srcBuf) {
+      const decoded = await decodeSourceAudio(MB, q, mbInput, trimStart, totalDur);
+      if (decoded) {
         const src = off.createBufferSource();
-        src.buffer = srcBuf;
+        src.buffer = decoded.buf;
         const g = off.createGain();
         g.gain.value = 0.92;
         src.connect(g); g.connect(comp);
-        src.start(0, trimStart, totalDur);
+        src.start(0, decoded.offset, totalDur);
         hasAny = true;
       }
     }
@@ -1711,8 +1789,9 @@
     // снимок состояния, которое мутации/эффект изменят за экспорт
     const savedColors = [state.color1, state.color2, state.fxBg];
     const savedMut = { timer: mutateTimer, factor: mutateSpeedFactor, target: mutateSpeedTarget, mix: colorMix };
-    let source = null, output = null;
+    let source = null, output = null, bannerPrep = null;
     // рендерим в OffscreenCanvas: без композитинга видимого предпросмотра
+    applyFullSize();
     const exportCanvas = typeof OffscreenCanvas !== 'undefined'
       ? new OffscreenCanvas(W, H) : canvas;
     const prevCtx = ctx;
@@ -1726,7 +1805,7 @@
         source = await openSeekFrameSource(q, trimStart, fps);
         toast('Исходник декодирую через seek, будет медленнее');
       }
-      const bannerPrep = await prepareBannerFrames();
+      bannerPrep = await prepareBannerFrames();
       state.banners.forEach(b => { if (b.kind === 'video') b.el.pause(); });
 
       output = new MB.Output({
@@ -1748,8 +1827,13 @@
       window.FX.reset();
       fxTime = 0;
       mutateTimer = 0; mutateSpeedFactor = 1; mutateSpeedTarget = 1; colorMix = 1;
+      const fxLastAt = {};
       fxSoundSink = (type, pitch) => {
-        if (state.soundOn && state.effectOn) fxEvents.push({ type, pitch, t: curFrameT });
+        if (!state.soundOn || !state.effectOn) return;
+        const minGap = (FX_SOUND_MIN_GAP[type] ?? 60) / 1000;
+        if (fxLastAt[type] !== undefined && curFrameT - fxLastAt[type] < minGap) return;
+        fxLastAt[type] = curFrameT;
+        if (fxEvents.length < 200000) fxEvents.push({ type, pitch, t: curFrameT });
       };
 
       const t0 = performance.now();
@@ -1762,6 +1846,7 @@
         return p;
       };
       let nextFrPromise = source.prefetch ? startNext(0) : null;
+      let lastYield = performance.now(), lastProgress = 0;
       for (let i = 0; i < totalFrames; i++) {
         if (exportCancel) break;
         curFrameT = i / fps;
@@ -1787,8 +1872,15 @@
         const addPromise = videoSource.add(curFrameT, 1 / fps);
         addPromise.catch(() => {});
         pendingAdds.push(addPromise);
-        if (pendingAdds.length >= 4) await pendingAdds.shift();
-        if (i % 5 === 0 || i === totalFrames - 1) {
+        if (pendingAdds.length >= 3) await pendingAdds.shift();
+        // не держим главный поток: каждые ~50 мс отдаём управление,
+        // иначе окно помечается «не отвечает» на длинном экспорте
+        if (performance.now() - lastYield > 50) {
+          lastYield = performance.now();
+          await new Promise(r => setTimeout(r, 0));
+        }
+        if (performance.now() - lastProgress > 250 || i === totalFrames - 1) {
+          lastProgress = performance.now();
           const done = i + 1;
           const elapsed = (performance.now() - t0) / 1000;
           const eta = done > 0 ? elapsed / done * (totalFrames - done) : 0;
@@ -1839,6 +1931,7 @@
     } finally {
       fxSoundSink = null;
       ctx = prevCtx;
+      if (bannerPrep) bannerPrep.forEach(p => p.frames.forEach(f => { try { f.bmp.close(); } catch (e) {} }));
       if (source) source.close();
       state.color1 = savedColors[0]; state.color2 = savedColors[1]; state.fxBg = savedColors[2];
       mutateTimer = savedMut.timer; mutateSpeedFactor = savedMut.factor;
@@ -1848,6 +1941,7 @@
       state.banners.forEach(b => { if (b.kind === 'video') b.el.play().catch(() => {}); });
       state.exporting = false;
       state.fastExporting = false;
+      applyPreviewSize();
       $('exportBar').hidden = true;
       updateExportButtons();
     }
@@ -1985,6 +2079,11 @@
     $('soundSet').onchange = e => { state.soundSet = e.target.value; ensureAudio(); autosave(); };
     $('mutateOn').onchange = e => { state.mutateOn = e.target.checked; mutateTimer = 0; autosave(); };
     $('mutateEvery').onchange = e => { state.mutateEvery = +e.target.value; mutateTimer = 0; autosave(); };
+    $('previewQuality').onchange = e => {
+      state.previewQuality = e.target.value;
+      dynScale = 1; frameEmaMs = 8; framesSinceAdapt = 0;
+      applyPreviewSize(); autosave();
+    };
 
     $('btnRandom').onclick = () => {
       const list = window.FX.list;
@@ -2061,5 +2160,12 @@
   renderSaveFolder();
   renderExportHistory();
   restoreSaveFolder();
+  document.addEventListener('visibilitychange', () => {
+    state.banners.forEach(b => {
+      if (b.kind !== 'video') return;
+      if (document.hidden) b.el.pause();
+      else if (!state.exporting) b.el.play().catch(() => {});
+    });
+  });
   requestAnimationFrame(loop);
 })();
