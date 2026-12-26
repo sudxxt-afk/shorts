@@ -95,9 +95,10 @@
       st.lastT = t;
       st.parts = st.parts || [];
       st.rand = st.rand || mulberry(1234567 + id.length * 99991);
-      states[id] = st;
+      activeState = states[id] = st;
       return [st, 0];
     }
+    activeState = st;
     const dt = clamp(t - st.lastT, 0, 0.05);
     st.lastT = t;
     return [st, dt];
@@ -123,8 +124,8 @@
       const g2 = cv.getContext('2d');
       g2.setTransform(sc, 0, 0, sc, 0, 0);
       const g = g2.createRadialGradient(w / 2, h / 2, 40, w / 2, h / 2, Math.max(w, h) * 0.75);
-      g.addColorStop(0, rgba(s.bg, 0.88));
-      g.addColorStop(0.55, 'rgba(5,5,12,0.96)');
+      g.addColorStop(0, s.bg);
+      g.addColorStop(0.55, '#05050c');
       g.addColorStop(1, '#000000');
       g2.fillStyle = g;
       g2.fillRect(0, 0, w, h);
@@ -426,7 +427,7 @@
     }
 
     if (dt > 0) {
-      st.rings.forEach(r => { r.gap += r.speed * dt; });
+      st.rings.forEach(r => { r.gap += r.speed * dt * (1 + .6*s.stage); });
       const cur = ringAt(st.current);
       if (cur) {
         const ba = Math.atan2(st.ball.y - cy, st.ball.x - cx);
@@ -470,7 +471,7 @@
     }
     drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
-    bigCounter(ctx, cx, y + h - 62, String(st.escaped), '#ffffff', 58);
+    if (!s.story) bigCounter(ctx, cx, y + h - 62, String(st.escaped), '#ffffff', 58);
   }
 
   /* ================= 2. Удвоение ×2 на кольце ================= */
@@ -484,7 +485,7 @@
       gate: -Math.PI / 2, doubles: 0, total: 1,
       cap: clamp(Math.round(s.count) * 3, 24, 180),
     }));
-    const gateHalf = 0.72;
+    const gateHalf = .72 + .23*Math.sin(t*1.9);
 
     if (dt > 0) {
       st.gate += dt * 0.3;
@@ -537,11 +538,11 @@
     ctx.stroke();
     ctx.restore();
     const gx = cx + Math.cos(st.gate) * (R + 44), gy = cy + Math.sin(st.gate) * (R + 44);
-    bigCounter(ctx, clamp(gx, x + 70, x + w - 70), clamp(gy, y + 60, y + h - 40), '2', '#22ff88', 62);
+    bigCounter(ctx, clamp(gx, x + 70, x + w - 70), clamp(gy, y + 60, y + h - 40), '×2', '#22ff88', 62);
 
     st.balls.forEach((b, i) => drawBall(ctx, b, i < 26));
     drawParts(ctx, st, dt);
-    bigCounter(ctx, cx, y + h - 58, String(st.total), '#ffffff', 58);
+    if (!s.story) bigCounter(ctx, cx, y + h - 58, String(st.total), '#ffffff', 58);
   }
 
   function collidePairs(balls) {
@@ -577,7 +578,7 @@
     }));
     const rows = [
       { y: y + h * 0.36, segs: [{ to: 0.5, mult: 2, hue: 130 }, { to: 1, mult: 5, hue: 45 }] },
-      { y: y + h * 0.62, segs: [{ to: 0.45, mult: 2, hue: 130 }, { to: 0.56, mult: 10, hue: 330 }, { to: 1, mult: 5, hue: 45 }] },
+      { y: y + h * 0.62, segs: [{ to: 0.45 + .18*Math.sin(t*1.6), mult: 2, hue: 130 }, { to: 0.56 + .18*Math.sin(t*1.6), mult: 10, hue: 330 }, { to: 1, mult: 5, hue: 45 }] },
       { y: y + h * 0.87, segs: [{ to: 0.5, mult: 2, hue: 280 }, { to: 1, mult: 2, hue: 200 }] },
     ];
 
@@ -634,13 +635,13 @@
         ctx.shadowColor = hsl(seg.hue, 100, 60); ctx.shadowBlur = shadowVal(22);
         ctx.beginPath(); ctx.moveTo(sx + 8, row.y); ctx.lineTo(ex - 8, row.y); ctx.stroke();
         ctx.restore();
-        bigCounter(ctx, (sx + ex) / 2, row.y - 40, String(seg.mult), hsl(seg.hue, 100, 68), 52);
+        bigCounter(ctx, (sx + ex) / 2, row.y - 40, '×'+seg.mult, hsl(seg.hue, 100, 68), 52);
         from = seg.to;
       });
     });
     st.balls.forEach((b, i) => drawBall(ctx, b, i < 20));
     drawParts(ctx, st, dt);
-    bigCounter(ctx, x + w / 2, y + 150, String(st.produced), '#ffffff', 64);
+    if (!s.story) bigCounter(ctx, x + w / 2, y + 150, String(st.produced), '#ffffff', 64);
   }
 
   /* ================= 4. Столкновения рождают шарики ================= */
@@ -662,7 +663,7 @@
       st.spawnCool = Math.max(0, st.spawnCool - dt);
       st.balls.forEach(b => {
         stepBall(b, dt, 0);
-        keepSpeed(b, 500, 640);
+        keepSpeed(b, 500+175*s.stage, 640+175*s.stage);
         if (b.x - b.r < ax) { b.x = ax + b.r; b.vx = Math.abs(b.vx); b.squash = 1; b.squashAng = 0; }
         if (b.x + b.r > ax + aw) { b.x = ax + aw - b.r; b.vx = -Math.abs(b.vx); b.squash = 1; b.squashAng = 0; }
         if (b.y - b.r < ay) { b.y = ay + b.r; b.vy = Math.abs(b.vy); b.squash = 1; b.squashAng = Math.PI / 2; }
@@ -712,7 +713,7 @@
     ctx.restore();
     st.balls.forEach((b, i) => drawBall(ctx, b, i < 30));
     drawParts(ctx, st, dt);
-    bigCounter(ctx, x + w / 2, y + h - 52, String(st.total), '#ffffff', 50);
+    if (!s.story) bigCounter(ctx, x + w / 2, y + h - 52, String(st.total), '#ffffff', 50);
   }
 
   function roundRectPath(ctx, px, py, pw, ph, r) {
@@ -734,8 +735,9 @@
       rand: mulberry(5150), bounces: 0, cycles: 0, phase: 'grow', phaseT: 0, fromR: 0,
       ball: makeBall(cx - 80, cy - 120, 380, -80, 18 * s.size, 200),
     }));
+    const startR = Math.min(18*s.size,R*.26), maxR = R*.70;
+    if (s.story) st.ball.r = lerp(startR,maxR,s.stage);
     if (dt > 0) {
-      const startR = 18 * s.size, maxR = R * 0.7;
       if (st.phase === 'deflate') {
         // предел достигнут: шарик плавно сдувается обратно, полёт не прерывается
         st.phaseT += dt;
@@ -752,7 +754,7 @@
         if (res === 'bounce') {
           st.bounces++;
           st.ball.hue = (st.ball.hue + 24) % 360;
-          if (st.phase === 'grow') {
+          if (!s.story && st.phase === 'grow') {
             st.ball.r = Math.min(maxR, st.ball.r * 1.095 + 1.1);
             if (st.ball.r >= maxR) {
               st.phase = 'deflate'; st.phaseT = 0; st.fromR = st.ball.r;
@@ -763,12 +765,19 @@
         }
       }
     }
-    drawRing(ctx, cx, cy, R, 0, 0, 10, rgba(s.color2, 0.95), 20);
-    const pct = Math.round(st.ball.r / R * 100);
-    bigCounter(ctx, cx, cy, pct + '%', 'rgba(255,255,255,0.20)', 150);
+    if (!s.finale) drawRing(ctx, cx, cy, R, 0, 0, 10, rgba(s.color2, 0.95), 20);
+    const pct = st.pct = Math.min(100,Math.round(st.ball.r / maxR * 100));
+    if(s.story && s.stage>.72) {
+      for(let j=0;j<12;j++) {
+        const a=j*TAU/12;
+        const d = R+12+(s.stage-.72)*85+s.finale*(200+j%3*70);
+        drawRing(ctx,cx,cy,d,a+s.finale*.45,Math.PI-.17,9,hsl(40+j*4,100,65,1-s.finale),8);
+      }
+    }
+    if (!s.story) bigCounter(ctx, cx, cy, pct + '%', 'rgba(255,255,255,0.20)', 150);
     drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
-    bigCounter(ctx, cx, y + h - 56, String(st.bounces), '#ffffff', 56);
+    if (!s.story) bigCounter(ctx, cx, y + h - 56, String(st.bounces), '#ffffff', 56);
   }
 
   /* ================= 6. Уменьшающийся шарик ================= */
@@ -781,6 +790,7 @@
       ball: makeBall(cx, cy - R * 0.3, 300, 0, R * 0.5 * Math.min(1.4, s.size), 280),
     }));
     const startR = R * 0.5 * Math.min(1.4, s.size);
+    if(s.story) st.ball.r=lerp(startR,13,s.stage);
     if (dt > 0) {
       st.rot += dt * 0.5;
       if (st.phase === 'inflate') {
@@ -799,7 +809,7 @@
         if (res === 'bounce') {
           st.bounces++;
           st.ball.hue = (st.ball.hue + 19) % 360;
-          if (st.phase === 'shrink') {
+          if (!s.story && st.phase === 'shrink') {
             st.ball.r *= 0.945;
             if (st.ball.r < 13) {
               st.phase = 'inflate'; st.phaseT = 0; st.fromR = st.ball.r;
@@ -818,9 +828,9 @@
     drawRing(ctx, cx, cy, R, 0, 0, 10, rgba(s.color1, 0.95), 20);
     drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
-    const pct = Math.max(0, Math.round(st.ball.r / startR * 100));
-    bigCounter(ctx, cx, cy, pct + '%', 'rgba(255,255,255,0.20)', 130);
-    bigCounter(ctx, cx, y + h - 56, String(st.bounces), '#ffffff', 52);
+    const pct = st.pct = Math.max(0, Math.round((st.ball.r-13) / Math.max(1,startR-13) * 100));
+    if (!s.story) bigCounter(ctx, cx, cy, pct + '%', 'rgba(255,255,255,0.20)', 130);
+    if (!s.story) bigCounter(ctx, cx, y + h - 56, String(st.bounces), '#ffffff', 52);
   }
 
   /* ================= 7. Разрушение сегментов ================= */
@@ -844,7 +854,7 @@
     }
 
     if (dt > 0) {
-      st.rot += dt * 0.22;
+      st.rot += dt * (.22+.38*s.stage);
       const sub = 3, sdt = dt / sub;
       for (let k = 0; k < sub; k++) {
         stepBall(st.ball, sdt, 860);
@@ -882,7 +892,7 @@
     }
 
     // внешние кольца (следующие уровни)
-    for (let lvl = 4; lvl >= 1; lvl--) {
+    for (let lvl = Math.ceil(4*Math.min(1,(1-s.stage)*5)); lvl >= 1; lvl--) {
       const R = R0 + lvl * 24;
       for (let i = 0; i < SEG; i++) {
         const a0 = st.rot * (lvl % 2 ? -0.7 : 0.7) + i / SEG * TAU;
@@ -902,7 +912,8 @@
       const hue = st.segs[i] >= 2 ? 200 : 18;
       ctx.save();
       ctx.beginPath();
-      ctx.arc(cx, cy, R0, a0 + 0.025, a0 + TAU / SEG - 0.025);
+      const flight = (s.finale||0)*(280+i%4*120);
+      ctx.arc(cx, cy, R0+flight, a0 + 0.025, a0 + TAU / SEG - 0.025);
       ctx.strokeStyle = hsl(hue, 100, st.segs[i] >= 2 ? 60 : 56);
       ctx.lineWidth = 15; ctx.lineCap = 'round';
       ctx.shadowColor = hsl(hue, 100, 60); ctx.shadowBlur = shadowVal(16);
@@ -911,7 +922,7 @@
     }
     drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
-    bigCounter(ctx, cx, y + h - 56, String(st.current + 1), '#ffffff', 50);
+    if (!s.story) bigCounter(ctx, cx, y + h - 56, String(st.current + 1), '#ffffff', 50);
   }
 
   /* ================= 8. Сжимающееся кольцо ================= */
@@ -930,7 +941,7 @@
 
     if (dt > 0) {
       st.roundT += dt;
-      st.gap += dt * (0.55 + k * 0.7);
+      st.gap += dt * (0.55 + k * 0.7) * (st.rounds%2 ? -1 : 1);
       st.flash = Math.max(0, st.flash - dt * 2);
       const gapHalf = Math.atan2(st.ball.r * 1.7, Math.max(R, 40));
       const sub = 3, sdt = dt / sub;
@@ -954,7 +965,7 @@
       }
     }
 
-    bigCounter(ctx, cx, cy, pct + '%', k > 0.72 ? 'rgba(255,60,60,0.34)' : 'rgba(255,255,255,0.20)', 170);
+    if (!s.story) bigCounter(ctx, cx, cy, pct + '%', k > 0.72 ? 'rgba(255,60,60,0.34)' : 'rgba(255,255,255,0.20)', 170);
     const gapHalf = Math.atan2(st.ball.r * 1.7, Math.max(R, 40));
     drawRing(ctx, cx, cy, R, st.gap, gapHalf, 13,
       hsl(lerp(190, 0, k), 100, 60), 26);
@@ -967,7 +978,7 @@
       ctx.fillRect(x, y, w, h);
       ctx.restore();
     }
-    bigCounter(ctx, cx, y + h - 56, String(st.rounds), '#ffffff', 58);
+    if (!s.story) bigCounter(ctx, cx, y + h - 56, String(st.rounds), '#ffffff', 58);
   }
 
   /* ================= 9. Паутина линий ================= */
@@ -995,7 +1006,7 @@
         if (st.ball.y + st.ball.r > ay + ah) { st.ball.y = ay + ah - st.ball.r; st.ball.vy = -Math.abs(st.ball.vy); hit = true; }
         if (hit) {
           st.bounces++;
-          if (st.bounces % 90 === 0) {
+          if (st.bounces % 12 === 0) {
             // лёгкий поворот траектории: узор никогда не повторяется дословно
             const va = Math.atan2(st.ball.vy, st.ball.vx) + 0.37;
             const sp = Math.hypot(st.ball.vx, st.ball.vy);
@@ -1046,7 +1057,7 @@
     });
     drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
-    bigCounter(ctx, x + w / 2, y + h - 52, String(st.bounces), '#ffffff', 54);
+    if (!s.story) bigCounter(ctx, x + w / 2, y + h - 52, String(st.bounces), '#ffffff', 54);
   }
 
   /* ================= 10. Радужное закрашивание ================= */
@@ -1078,7 +1089,7 @@
         st.ball.hue = (st.ball.hue + sdt * 130) % 360;
         // штамп краски по траектории
         const gx = Math.round((st.ball.x - cx) / cell), gy = Math.round((st.ball.y - cy) / cell);
-        const rad = Math.max(1, Math.round(st.ball.r / cell));
+        const rad = Math.max(1, Math.round(st.ball.r / cell*(1+s.stage*1.5)));
         for (let oy = -rad; oy <= rad; oy++) {
           for (let ox = -rad; ox <= rad; ox++) {
             if (ox * ox + oy * oy > rad * rad + 1) continue;
@@ -1088,7 +1099,7 @@
         }
       }
       // круг закрашен — старые клетки мягко растворяются, шарик красит заново
-      if (!st.dissolving && st.cells.size / st.total > 0.93) {
+      if (!s.story && !st.dissolving && st.cells.size / st.total > 0.93) {
         st.dissolving = true;
         st.cycles++;
         burst(st, cx, cy, 300, 110, 680);
@@ -1103,6 +1114,15 @@
       }
     }
 
+    if(s.story && s.stage>.85) {
+      const r=R*(s.stage-.85)/.15;
+      for(let gx=-Math.ceil(r/cell);gx<=r/cell;gx++) {
+        for(let gy=-Math.ceil(r/cell);gy<=r/cell;gy++) {
+          const d=Math.hypot(gx,gy)*cell;
+          if(d<r) st.cells.set((gx+64)*128+gy+64,d*1.6);
+        }
+      }
+    }
     // закрашенные клетки
     ctx.save();
     ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.clip();
@@ -1118,7 +1138,7 @@
     drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
     const pct = Math.min(100, Math.round(st.cells.size / st.total * 100));
-    bigCounter(ctx, cx, y + h - 56, pct + '%', '#ffffff', 66);
+    if (!s.story) bigCounter(ctx, cx, y + h - 56, pct + '%', '#ffffff', 66);
   }
 
   /* ================= 11. Спираль к центру ================= */
@@ -1151,6 +1171,7 @@
             const [gx, gy] = pos(gate);
             burst(st, gx, gy, 90 + gi * 90, 20, 360);
             b.flash = 1; emit('gate', gate);
+            st.points = (st.points||0) + [2,5,10][gi];
           }
         });
         if (b.p >= 1) {
@@ -1203,7 +1224,7 @@
 
     st.balls.forEach(b => drawBall(ctx, b));
     drawParts(ctx, st, dt);
-    bigCounter(ctx, cx, y + h - 56, String(st.laps), '#ffffff', 56);
+    if (!s.story) bigCounter(ctx, cx, y + h - 56, String(st.laps), '#ffffff', 56);
   }
 
   /* ================= 12. Спираль ×N: умножение в конце трека ================= */
@@ -1226,7 +1247,7 @@
     const innerRx = Math.max(72, maxRx * 0.19), innerRy = Math.max(52, maxRy * 0.2);
     const turns = 2;
     const startAng = -Math.PI / 2;
-    const lapDur = 8.2;
+    const lapDur = 8.2-2.8*s.stage;
     const baseHues = [hexHue(s.color1 || '#ff2020'), hexHue(s.color2 || '#22d3ee')];
 
     const pos = (p, lane) => {
@@ -1517,7 +1538,7 @@
     }
     const pegs = st.pegs;
     if (dt > 0) pegs.forEach(p => { p.flash = Math.max(0, p.flash - dt * 4); });
-    const bins = [10, 2, 5, 0, 5, 2, 10];
+    const bins = [10, 2, 5, s.stage>.75?25:0, 5, 2, 10];
     const binW = (w - 80) / bins.length;
 
     if (dt > 0) {
@@ -1583,11 +1604,11 @@
       roundRectPath(ctx, bx + 5, y + h - 100, binW - 10, 82, 16);
       ctx.fill();
       ctx.restore();
-      bigCounter(ctx, bx + binW / 2, y + h - 59, String(mult), '#ffffff', 46);
+      bigCounter(ctx, bx + binW / 2, y + h - 59, '×'+mult, '#ffffff', 46);
     });
     st.balls.forEach((b, i) => drawBall(ctx, b, i < 16));
     drawParts(ctx, st, dt);
-    bigCounter(ctx, x + w / 2, y + 150, String(st.score), '#ffffff', 56);
+    if (!s.story) bigCounter(ctx, x + w / 2, y + 150, String(st.score), '#ffffff', 56);
   }
 
   /* ================= 13. Фигура Лиссажу ================= */
@@ -1599,8 +1620,8 @@
       rand: mulberry(111), phase: 0, loops: 0, hue: 190,
     }));
     // частоты медленно дрейфуют: узор никогда не повторяется дословно
-    const fa = 3 + Math.sin(t * 0.021) * 0.85;
-    const fb = 2 + Math.cos(t * 0.017) * 0.7;
+    const fa = 3 + Math.sin(t * .21) * .85*(1-s.stage);
+    const fb = 2 + Math.cos(t * .17) * .7*(1-s.stage);
     const delta = t * 0.11;
     if (dt > 0) {
       const prev = st.phase;
@@ -1660,7 +1681,7 @@
     ctx.beginPath(); ctx.arc(hx - 6, hy - 7, 6, 0, TAU);
     ctx.fillStyle = '#ffffff'; ctx.fill();
     drawParts(ctx, st, dt);
-    bigCounter(ctx, cx, y + h - 56, String(st.loops), '#ffffff', 56);
+    if (!s.story) bigCounter(ctx, cx, y + h - 56, String(st.loops), '#ffffff', 56);
   }
 
   /* ================= 14. Маятники в ряд ================= */
@@ -1688,7 +1709,7 @@
       const px = x + w * (0.5 + (i - (n - 1) / 2) * 0.76 / Math.max(1, n - 1));
       const len = maxLen * (0.55 + 0.45 * i / Math.max(1, n - 1));
       // период зависит от длины: волна синхронизации расходится и сходится
-      const period = 2.4 * Math.sqrt(len / maxLen) + i * 0.045;
+      const period = lerp(2.4*Math.sqrt(len/maxLen)+i*.045,2.4,Math.pow(s.stage,6));
       const ang = Math.sin(st.time * TAU / period) * 0.46;
       const bx = px + Math.sin(ang) * len;
       const by = topY + Math.cos(ang) * len;
@@ -1715,7 +1736,7 @@
       ctx.fillStyle = '#ffffff'; ctx.fill();
     }
     drawParts(ctx, st, dt);
-    bigCounter(ctx, x + w / 2, y + h - 52, String(st.cycles), '#ffffff', 54);
+    if (!s.story) bigCounter(ctx, x + w / 2, y + h - 52, String(st.cycles), '#ffffff', 54);
   }
 
   const BLACK_AFTER = [0, 1, 3, 4, 5, 7, 8, 10, 11, 12];
@@ -1750,7 +1771,7 @@
         burst(st, keyX(st.from), keyTop + 10, st.ball.hue, 12, 300);
       }
       const bx = lerp(keyX(st.from), keyX(st.to), st.p);
-      const arc = Math.sin(st.p * Math.PI) * (105 + dist * 17);
+      const arc = Math.sin(st.p * Math.PI) * Math.min(keyTop-y-50,105+dist*17+45*s.stage);
       st.ball.x = bx;
       st.ball.y = keyTop - 26 - arc;
       pushTrail(st.ball, bx, st.ball.y);
@@ -1788,14 +1809,14 @@
     });
     drawBall(ctx, st.ball);
     drawParts(ctx, st, dt);
-    bigCounter(ctx, x + w / 2, y + 150, String(st.notes), '#ffffff', 62);
+    if (!s.story) bigCounter(ctx, x + w / 2, y + 150, String(st.notes), '#ffffff', 62);
   }
 
   /* ================= 16. Чёрная дыра ================= */
   function blackHole(ctx, x, y, w, h, t, s) {
     zoneBg(ctx, x, y, w, h, s);
     const cx = x + w / 2, cy = y + h * 0.5;
-    const coreR = Math.min(w, h) * 0.085;
+    const coreR = Math.min(w,h)*(.085+.045*s.stage);
     const [st, dt] = getState('blackHole', w, h, s, t, () => ({
       rand: mulberry(444), balls: [], eaten: 0, spawnT: 0, spin: 0, flash: 0,
       cap: clamp(Math.round(s.count), 16, 90),
@@ -1868,7 +1889,7 @@
     ctx.fill();
     ctx.restore();
     drawParts(ctx, st, dt);
-    bigCounter(ctx, cx, y + h - 56, String(st.eaten), '#ffffff', 58);
+    if (!s.story) bigCounter(ctx, cx, y + h - 56, String(st.eaten), '#ffffff', 58);
   }
 
   /* ================= 17. Змейка из шариков ================= */
@@ -1895,10 +1916,10 @@
       });
       if (target) {
         const want = Math.atan2(target.y - head.y, target.x - head.x);
-        const turn = clamp(angDiff(want, head.ang), -2.5 * dt, 2.5 * dt);
+        const turn = clamp(angDiff(want, head.ang), -5 * dt, 5 * dt);
         head.ang += turn + Math.sin(t * 2.2) * 0.35 * dt; // лёгкий вихляж
       }
-      const speed = 430;
+      const speed = 430+140*s.stage;
       head.x += Math.cos(head.ang) * speed * dt;
       head.y += Math.sin(head.ang) * speed * dt;
       // отскок от стен арены
@@ -1967,13 +1988,13 @@
       }
     }
     drawParts(ctx, st, dt);
-    bigCounter(ctx, x + w / 2, y + h - 52, String(st.eaten), '#ffffff', 56);
+    if (!s.story) bigCounter(ctx, x + w / 2, y + h - 52, String(st.eaten), '#ffffff', 56);
   }
 
   /* ================= 18. Гонка двух шариков ================= */
   function race(ctx, x, y, w, h, t, s) {
     zoneBg(ctx, x, y, w, h, s);
-    const GOAL = 8; // колец на раунд
+    const GOAL = clamp(Math.round(s.count/5),4,12); // колец на раунд
     const [st, dt] = getState('race', w, h, s, t, () => {
       const rand = mulberry(666);
       const mkRacer = hue => ({
@@ -1982,7 +2003,7 @@
       });
       return {
         rand, score: [0, 0], round: 1, phase: 'run', phaseT: 0, winner: -1,
-        racers: [mkRacer(330), mkRacer(190)], slowmo: 1,
+        racers: [mkRacer(hexHue(s.color1)), mkRacer(hexHue(s.color2))], slowmo: 1,
       };
     });
     const cy = y + h * 0.58;
@@ -2112,9 +2133,9 @@
     drawParts(ctx, st, dt);
 
     // табло счёта цифрами двух цветов
-    bigCounter(ctx, x + w / 2 - 118, y + 122, String(st.score[0]), hsl(330, 100, 68), 118);
+    bigCounter(ctx, x + w / 2 - 118, y + 122, String(st.score[0]), hsl(st.racers[0].hue, 100, 68), 118);
     bigCounter(ctx, x + w / 2, y + 122, ':', 'rgba(255,255,255,0.85)', 96);
-    bigCounter(ctx, x + w / 2 + 118, y + 122, String(st.score[1]), hsl(190, 100, 68), 118);
+    bigCounter(ctx, x + w / 2 + 118, y + 122, String(st.score[1]), hsl(st.racers[1].hue, 100, 68), 118);
     // корона победителю раунда — вспышка над его счётом
     if (st.phase === 'celebrate' && st.winner >= 0) {
       const wx = x + w / 2 + (st.winner === 0 ? -118 : 118);
@@ -2128,8 +2149,100 @@
     }
   }
 
+  // Одна шкала для предпросмотра, экспорта и воркера. Старые симуляции
+  // продолжают считать результат по физике, новые сцены допускают seek.
+  const challenges = window.makeChallenges({clamp, lerp, hsl, hexHue, drawSpriteBall, mulberry});
+  let timeline = null, activeState;
+  function score(id, st) {
+    switch (id) {
+      case 'ring-escape': return 'Пройдено колец   '+st.escaped;
+      case 'doubler': case 'collision': case 'gates':
+        return 'Создано шариков   '+(st.total ?? st.produced);
+      case 'grow': case 'shrink': return 'Размер   '+st.pct+'%';
+      case 'shatter': return 'Разбито колец   '+st.current;
+      case 'shrink-ring': return 'Раунды   '+st.rounds;
+      case 'web': return 'Отскоки   '+st.bounces;
+      case 'paint': return 'Закрашено   '+Math.min(100,Math.round(st.cells.size/st.total*100))+'%';
+      case 'spiral-run': return 'Очки   '+(st.points||0);
+      case 'spiral-multiply': return 'Умножения   '+st.multiplies;
+      case 'plinko': return 'Очки   '+st.score;
+      case 'lissajous': return 'Обороты   '+st.loops;
+      case 'pendulums': return 'Волны   '+st.cycles;
+      case 'piano': return 'Ноты   '+st.notes;
+      case 'black-hole': return 'Поглощено   '+st.eaten;
+      case 'snake': return 'Съедено   '+st.eaten;
+      case 'race': {
+        const [l,r]=st.racers;
+        const lead=st.score[0]-st.score[1] || l.escaped-r.escaped;
+        return st.finished ? (lead===0?'Ничья':lead>0?'Победа слева':'Победа справа') :
+          'Раунд '+st.round+'   •   '+l.escaped+' : '+r.escaped;
+      }
+    }
+  }
+
+  function drawStage(fx,ctx,x,y,w,h,t,s,progress) {
+    const timed = s.story && s.duration>0;
+    const press = fx.id==='press' ? window.PressItems.timing(s) : null;
+    const pos = timed ? clamp(progress||0,0,1) : (t/(press?.duration||18))%1;
+    const end = press ? press.end : timed ? 1-clamp(.95/s.duration,.012,.12) : .94;
+    const p = Math.min(1,pos/end);
+    const key = [fx.id,s.story,s.duration,s.count,s.size,s.pressCycles,s.pressMaterial,s.pressSlow,s.pressSeed,w,h].join('|');
+    if (!timeline || timeline.key!==key || pos<timeline.pos-.001 || t<timeline.t) {
+      timeline={key,pos,t,finish:false};
+      if (!fx.challenge) for(const id in states) delete states[id];
+    }
+    const tl=timeline;
+    tl.t=t; tl.pos=pos;
+    const top=Math.min(88,h*.16);
+    const settings={...s,stage:p,finale:clamp((pos-end)/(1-end),0,1),story:!!s.story};
+    let label,customHeader;
+    if(fx.challenge) {
+      zoneBg(ctx,x,y,w,h,s);
+      const clock=timed ? pos*s.duration*(s.baseSpeed||1) : t;
+      // Меняем темп внутри отрезка, сохраняя обе крайние точки.
+      const pace = timed ? p + clamp((s.baseSpeed||1)-1,-.9,.9)*p*(1-p) : p;
+      const [caption,event,sound,header]=fx.draw(ctx,x,y+top,w,h-top,clock,settings,pace);
+      label=caption;customHeader=header;
+      if(tl.event!==undefined && event>tl.event && sound && p<1) emit(sound,.3+p*.6);
+      tl.event=event;
+    } else {
+      // На низких зонах сохраняем минимальную высоту для физики Плинко и гонки.
+      const scale=Math.min(1,(h-top)/560);
+      ctx.save(); ctx.translate(x,y+top); ctx.scale(scale,scale);
+      if(p===1 && tl.stop===undefined) tl.stop=t;
+      fx.draw(ctx,0,0,w/scale,(h-top)/scale,tl.stop??t,settings,p);
+      ctx.restore();
+      activeState.finished=p===1;
+      label=score(fx.id,activeState);
+    }
+    if(p===1 && !tl.finish) { emit('win',1); tl.finish=true; }
+    ctx.save(); ctx.translate(x,y);
+    if(customHeader) customHeader(w,top);
+    else {
+      ctx.fillStyle='#080d1e'; ctx.fillRect(0,0,w,top);
+      const gradient=ctx.createLinearGradient(0,0,w,0);
+      gradient.addColorStop(0,s.color1); gradient.addColorStop(1,s.color2);
+      ctx.fillStyle='#283047'; ctx.fillRect(0,top-8,w,8);
+      ctx.fillStyle=gradient; ctx.fillRect(0,top-8,w*p,8);
+      ctx.font='900 '+Math.round(top*.61)+'px Arial, sans-serif';
+      ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.fillStyle=p===1?'#ffde72':'#f5f9ff';
+      ctx.fillText(label,w*.47,top*.47,w*.81);
+    }
+    if(p===1) {
+      const k=(pos-end)/(1-end);
+      for(let j=0;j<42;j++) {
+        const u=(j*173)%w,v=top+h*(k*k*1.25-(j%8)*.055);
+        ctx.fillStyle=hsl(j*41,98,68,1-k);
+        ctx.fillRect(u,v,10,19);
+      }
+    }
+    ctx.restore();
+  }
+
   window.FX = {
     list: [
+      ...challenges,
       { id: 'ring-escape', name: 'Побег из колец', icon: '⭕', draw: ringEscape },
       { id: 'doubler',     name: 'Удвоение ×2',    icon: '🫧', draw: doubler },
       { id: 'gates',       name: 'Ворота ×10',     icon: '🚪', draw: gates },
@@ -2151,20 +2264,23 @@
       { id: 'race',        name: 'Гонка',          icon: '🏁', draw: race },
     ],
     draw(id, ctx, x, y, w, h, t, s, progress) {
-      const fx = this.list.find(f => f.id === id) || this.list[0];
+      const fx = this.list.find(f => f.id === id) || this.list.find(f => f.id === 'ring-escape');
       ctx.save();
       ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
-      fx.draw(ctx, x, y, w, h, t, s, progress);
+      if (s.story || fx.challenge) drawStage(fx,ctx,x,y,w,h,t,s,progress);
+      else fx.draw(ctx,x,y,w,h,t,{...s,stage:0},progress);
       ctx.restore();
     },
     setPerf,
     // сброс состояния всех эффектов: офлайн-экспорт стартует детерминированно с нуля
     reset() {
+      timeline = activeState = null;
       for (const id in states) delete states[id];
     },
-    // при смене эффекта старые состояния не держим: 19 эффектов с шариками,
+    // при смене эффекта старые состояния не держим: эффекты с шариками,
     // частицами и кэшами треков — лишняя память на длинном сеансе
     keepOnly(fxId) {
+      timeline = activeState = null;
       const map = {
         'ring-escape': 'ringEscape', 'shrink-ring': 'shrinkRing',
         'spiral-run': 'spiralRun', 'spiral-multiply': 'spiralMultiply',

@@ -5,9 +5,8 @@
 Открыть:                http://localhost:8000
 
 Как работает экспорт (стабильно, без привязки к реальному времени):
-  1. Браузер детерминированно рендерит кадры 1080×1920 (видео + залипалка +
-     баннеры + заголовок) и шлёт их сюда одним потоком raw BGRA без
-     промежуточного JPEG (JPEG по одному кадру — только фолбэк).
+  1. FFmpeg декодирует и кадрирует видео, браузер присылает только зону эффекта
+     и одно изображение текста. Для баннеров и прозрачности приходят полные кадры.
   2. Сервер пишет кадры в ffmpeg через pipe: H.264 — аппаратный h264_vaapi
      (Intel), если реально работает, иначе libx264 preset fast; профиль
      high/max — CRF 18/17 (VAAPI: CQP с тем же QP).
@@ -266,6 +265,8 @@ def probe_has_audio(path):
 class Session:
     def __init__(self, cfg):
         self.id = uuid.uuid4().hex
+        language = str(cfg.get("videoLanguage") or "")
+        self.video_language = language if re.fullmatch("[a-z]{3}", language) else ""
         self.fps = 60 if int(cfg.get("fps", 30)) == 60 else 30
         bitrate_cap = 25_000_000 if self.fps == 60 else 16_000_000
         self.bitrate = max(1_000_000, min(bitrate_cap, int(cfg.get("bitrate", 8_000_000))))
@@ -275,6 +276,14 @@ class Session:
         self.width = max(2, int(cfg.get("width", 1080)))
         self.height = max(2, int(cfg.get("height", 1920)))
         self.frame_size = self.width * self.height * 4 if self.frame_format in ("bgra", "rgba") else None
+        self.layout = cfg.get("layout")
+        self.fx_height = 0
+        if self.layout:
+            self.fx_height = int(self.layout["fxHeight"])
+            if ((self.width, self.height) != (1080, 1920) or self.fx_height % 2
+                    or not 0 <= self.fx_height <= 1152):
+                raise ValueError("неверный размер зоны")
+            self.frame_size = self.width * self.fx_height * 4
         self.cancelled = False
         self.source_stats = cfg.get("sourceStats") or {}
         self.total_frames = max(1, int(cfg.get("totalFrames", 1)))
@@ -288,7 +297,7 @@ class Session:
         self.proc = None
         self.frames_written = 0
         self.output_path = None
-        self.encoder = probe_encoder()
+        self.encoder = "libx264" if cfg.get("software") and ffmpeg_path() else probe_encoder()
         self.lock = threading.Lock()
         self.done = False
         # --- лог экспорта: отдельный файл на экспорт + общий журнал ---
@@ -428,6 +437,75 @@ class Session:
         except Exception:
             return ""
 
+    def native_inputs(self):
+        """Декодируем исходник один раз. До кодирования видео остаётся в YUV."""
+        cfg = self.layout
+        w, h = self.width, self.height - self.fx_height
+        def even(n):
+            return 2 * round(n / 2)
+        sw, sh = int(cfg["sourceW"]), int(cfg["sourceH"])
+        if not (1 <= sw <= 16384 and 1 <= sh <= 16384):
+            raise ValueError("неизвестный размер исходника")
+        fit = max if cfg.get("fill") else min
+        scale = fit(w / sw, h / sh) * float(cfg["zoom"]) / 100
+        dw, dh = even(sw * scale), even(sh * scale)
+        if min(dw, dh) < 2 or max(dw, dh) > 8192 or dw * dh > 16000000:
+            raise ValueError("для этого масштаба нужен режим совместимости")
+        x = even((w - dw) / 2 + int(cfg["x"]))
+        y = even((h - dh) / 2 + int(cfg["y"]))
+        color = str(cfg.get("color", ""))
+        if not re.fullmatch("#[0-9a-fA-F]{6}", color):
+            color = "#000000"
+        cmd = ["-filter_complex_threads", "3", "-ss", f"{self.trim_start:.6f}",
+               "-threads", "3", "-i", str(self.source_path)]
+        # Не растягиваем повреждённый или слишком короткий исходник до конца ролика.
+        clock = (f"[0:v:0]fps=fps={self.fps}:start_time=0:round=near,"
+                 f"tpad=stop_mode=clone:stop_duration=0.25,trim=end_frame={self.total_frames},"
+                 "setpts=PTS-STARTPTS,setsar=1")
+        main = f"scale={dw}:{dh}:flags=bicubic:out_color_matrix=bt709:out_range=tv,format=yuv420p"
+        if x <= 0 and y <= 0 and x+dw >= w and y+dh >= h:
+            graph = f"{clock},{main},crop={w}:{h}:{-x}:{-y}[top]"
+        else:
+            if cfg.get("bg") == "blur":
+                # Маленький фон, как в предпросмотре. Не размываем Full HD покадрово.
+                k = max(w / sw, h / sh) * 1.18
+                cw, ch = max(2,even(w/k)), max(2,even(h/k))
+                bg = (f"crop={cw}:{ch},scale=144:{max(2,even(144*h/w))}:flags=area:"
+                      "out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+                      f"eq=contrast=0.62:brightness=-0.16:saturation=0.78,scale={w}:{h}:flags=bilinear")
+            else:
+                bg = f"scale={w}:{h}:flags=neighbor,format=yuv420p,drawbox=c=0x{color[1:]}:t=fill"
+            graph = (f"{clock},split[base][fg];[base]{bg}[back];[fg]{main}[face];"
+                     f"[back][face]overlay=x={x}:y={y}:shortest=1[top]")
+        tail = "[top]"
+        if self.fx_height:
+            cmd += ["-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{w}x{self.fx_height}",
+                    "-framerate", str(self.fps), "-i", "pipe:0"]
+            graph += (";[1:v]scale=in_range=full:out_range=tv:out_color_matrix=bt709,"
+                      "format=yuv420p[fx];[top][fx]vstack=inputs=2:shortest=1[stack]")
+            tail = "[stack]"
+        if cfg.get("labels"):
+            cmd += ["-i", str(self.tmp / "labels.png")]
+            index = 2 if self.fx_height else 1
+            graph += f";{tail}[{index}:v]overlay=repeatlast=1[labels]"
+            tail = "[labels]"
+        fmt = "format=nv12,hwupload" if self.encoder == "h264_vaapi" else "format=yuv420p"
+        graph += f";{tail}setsar=1,{fmt}[video]"
+        return cmd + ["-filter_complex", graph, "-map", "[video]"]
+
+    def read_batch(self, stream, length, first):
+        if not self.frame_size or length <= 0 or length % self.frame_size:
+            raise ValueError("неверная длина пакета кадров")
+        count = length // self.frame_size
+        if first != self.frames_written or count > 4 or first + count > self.total_frames:
+            raise ValueError("нарушен порядок кадров")
+        if not hasattr(self, "_frame_buffer"):
+            self._frame_buffer = bytearray(self.frame_size)
+        for _ in range(count):
+            if stream.readinto(self._frame_buffer) != self.frame_size:
+                raise ValueError("передача кадра прервана")
+            self.write_frame(self._frame_buffer)
+
     def begin(self):
         # Этап 1: только видео из кадров браузера. Звук залипалки известен
         # только после рендера всех кадров, поэтому звук подмешиваем на
@@ -441,7 +519,12 @@ class Session:
         cmd = [ff, "-hide_banner", "-loglevel", "error", "-y"]
         if self.encoder == "h264_vaapi":
             cmd += ["-vaapi_device", "/dev/dri/renderD128"]
-        if self.frame_format in ("bgra", "rgba"):
+        if self.layout:
+            if not self.fx_height:
+                cmd += ["-nostdin", "-progress", str(self.tmp / "progress.txt")]
+            cmd += self.native_inputs()
+            self.log_event(f"FFmpeg собирает исходник, высота передаваемой зоны: {self.fx_height}")
+        elif self.frame_format in ("bgra", "rgba"):
             # raw BGRA/RGBA одним потоком: никакого промежуточного JPEG и
             # 1800 HTTP-запросов на минуту видео; в YUV конвертирует ffmpeg
             cmd += ["-f", "rawvideo", "-pix_fmt", self.frame_format,
@@ -454,8 +537,9 @@ class Session:
         vf = "scale=in_range=full:in_color_matrix=bt709:out_range=limited:out_color_matrix=bt709,format=nv12,hwupload" \
             if self.encoder == "h264_vaapi" else \
             "scale=in_range=full:in_color_matrix=bt709:out_range=limited:out_color_matrix=bt709,format=yuv420p"
-        cmd += ["-vf", vf,
-                "-color_range", "tv", "-colorspace", "bt709",
+        if not self.layout:
+            cmd += ["-vf", vf]
+        cmd += ["-color_range", "tv", "-colorspace", "bt709",
                 "-color_trc", "bt709", "-color_primaries", "bt709",
                 "-fps_mode", "cfr", "-r", str(self.fps),
                 "-video_track_timescale", "90000",
@@ -471,7 +555,7 @@ class Session:
                         "-b:v", str(self.bitrate), "-maxrate", str(self.bitrate),
                         "-bufsize", str(self.bitrate * 2)]
         else:
-            cmd += ["-c:v", "libx264", "-preset", "fast", "-profile:v", "high"]
+            cmd += ["-c:v", "libx264", "-preset", "veryfast" if self.profile == "standard" else "fast", "-profile:v", "high"]
             if self.crf:
                 cmd += ["-crf", str(self.crf),
                         "-maxrate", str(self.bitrate), "-bufsize", str(self.bitrate * 2)]
@@ -479,9 +563,9 @@ class Session:
                 cmd += ["-b:v", str(self.bitrate), "-maxrate", str(self.bitrate),
                         "-bufsize", str(self.bitrate * 2)]
         cmd += ["-g", str(self.fps * 2), str(self.video_tmp)]
-        log = open(self.tmp / "ffmpeg.log", "wb")
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
-                                     stdout=subprocess.DEVNULL, stderr=log)
+        with open(self.tmp / "ffmpeg.log", "wb") as log:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                         stdout=subprocess.DEVNULL, stderr=log)
         self.log_event(f"ffmpeg запущен: энкодер {self.encoder}, кадров ждём {self.total_frames}")
 
     def mux_audio(self):
@@ -518,8 +602,11 @@ class Session:
                 "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
                 "-ar", "48000", "-ac", "2", "-t", dur,
                 "-avoid_negative_ts", "make_zero",
-                "-movflags", "+faststart",
-                str(self.output_path)]
+                "-movflags", "+faststart"]
+        if self.video_language:
+            cmd += ["-metadata:s:v:0", f"language={self.video_language}",
+                    "-metadata:s:a:0", f"language={self.video_language}"]
+        cmd.append(str(self.output_path))
         self.log_event("подмешиваю звук (AAC)")
         with open(self.tmp / "ffmpeg-mux.log", "wb") as log:
             r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=log, timeout=600)
@@ -549,7 +636,8 @@ class Session:
     def finish(self):
         if not self.proc:
             raise RuntimeError("экспорт не был начат")
-        if self.frames_written != self.total_frames:
+        direct = self.layout and not self.fx_height
+        if not direct and self.frames_written != self.total_frames:
             self.cancel()
             raise RuntimeError(
                 f"кадров получено {self.frames_written} из {self.total_frames}, файл не собран")
@@ -569,9 +657,11 @@ class Session:
         # рендерили; расхождение = энкодер/мукс сломался, честная ошибка
         info = probe_media(self.output_path)
         got = info["frames"] if info else count_video_frames(self.output_path)
+        if direct:
+            self.frames_written = got if got >= 0 else self.total_frames
         expect_dur = self.total_frames / self.fps
         problems = []
-        if got != -1 and abs(got - self.total_frames) > 1:
+        if got != -1 and got != self.total_frames:
             problems.append(f"кадров {got} из {self.total_frames}")
         if info and info["duration"] is not None:
             if abs(info["duration"] - expect_dur) > max(0.6, expect_dur * 0.02):
@@ -627,6 +717,11 @@ class Session:
                 self.proc.kill()
                 self.proc.wait(timeout=10)
             except Exception:
+                pass
+        if self.proc and self.proc.stdin:
+            try:
+                self.proc.stdin.close()
+            except OSError:
                 pass
         if self.output_path and not self.done:
             try:
@@ -786,6 +881,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({
                 "ok": bool(enc),
                 "ffmpeg": bool(ffmpeg_path()),
+                "nativeCompose": 1,
                 "encoder": enc or None,
                 "exportsDir": str(EXPORTS),
                 "logsDir": str(LOGS),
@@ -894,7 +990,7 @@ class Handler(BaseHTTPRequestHandler):
                                 **sess.log_info()})
                 return
 
-            m = re.match(r"^/api/export/([0-9a-f]{32})/(source|fxaudio|begin|frame|finish|cancel)$", path)
+            m = re.match(r"^/api/export/([0-9a-f]{32})/(source|labels|fxaudio|begin|progress|frame|batch|finish|cancel)$", path)
             if not m:
                 self.send_json({"ok": False, "error": "неизвестный запрос"}, 404)
                 return
@@ -914,6 +1010,16 @@ class Handler(BaseHTTPRequestHandler):
                     got = self.stream_body_to_file(sess.source_path)
                     sess.log_event(f"исходник получен сервером: {got} байт")
                     self.send_json({"ok": True})
+                elif action == "labels":
+                    self.stream_body_to_file(sess.tmp / "labels.png", limit=16 * 1024 * 1024)
+                    self.send_json({"ok": True})
+                elif action == "progress":
+                    self.read_body(1024)
+                    progress = sess.tmp / "progress.txt"
+                    text = progress.read_text() if progress.exists() else ""
+                    frames = re.findall(r"^frame=\s*(\d+)", text, re.MULTILINE)
+                    self.send_json({"ok": True, "done": sess.proc.poll() is not None,
+                                    "frames": int(frames[-1]) if frames else 0})
                 elif action == "fxaudio":
                     sess.fx_path = sess.tmp / "fx.wav"
                     got = self.stream_body_to_file(sess.fx_path, limit=512 * 1024 * 1024)
@@ -923,6 +1029,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.read_body(1024 * 1024)
                     sess.begin()
                     self.send_json({"ok": True, "encoder": sess.encoder})
+                elif action == "batch":
+                    sess.read_batch(self.rfile, int(self.headers.get("Content-Length", 0)),
+                                    int(self.headers.get("X-First-Frame", -1)))
+                    self.send_json({"ok": True, "frames": sess.frames_written})
                 elif action == "frame":
                     data = self.read_body(16 * 1024 * 1024)
                     sess.write_frame(data)

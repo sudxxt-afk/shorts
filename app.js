@@ -13,7 +13,8 @@
     playing: false,
     effectOn: true,
     effect: 'ring-escape',
-    zoneH: 40, count: 40, spiralMult: 3, speed: 1, size: 1, zoneAlpha: 100,
+    pressMaterial: 'mix', pressCycles: 0, pressSlow: true, pressSeed: 0,
+    videoLanguage: '', story: true, zoneH: 40, count: 40, spiralMult: 3, speed: 1, size: 1, zoneAlpha: 100,
     color1: '#ff3b7a', color2: '#22d3ee', fxBg: '#0b1020',
     bgMode: 'blur', bgColor: '#111827',
     vidScale: 100, vidX: 0, vidY: 0, fitMode: 'fit',
@@ -42,6 +43,10 @@
     ['#14b8a6', '#f472b6', '#04202b'],
   ];
   const TEMPLATES = [
+    { name: '🗜️ Пресс', sub: 'краш-тест', apply: { effect: 'press', zoneH: 33, speed: 1, size: 1, palette: 0 } },
+    { name: '🏆 Выбывание', sub: '100 → 1', apply: { effect: 'knockout', zoneH: 33, count: 40, speed: 1, size: 1, palette: 0 } },
+    { name: '⚔️ Территория', sub: 'два цвета', apply: { effect: 'territory', zoneH: 32, count: 48, speed: 1, size: 1, palette: 0 } },
+    { name: '🌋 Лава', sub: 'побег наверх', apply: { effect: 'lava', zoneH: 32, count: 60, speed: 1, size: 1, palette: 2 } },
     { name: '⭕ Побег', sub: '100 колец', apply: { effect: 'ring-escape', effectOn: true, zoneH: 40, count: 100, speed: 1, size: 1, palette: 0 } },
     { name: '🫧 Удвоение', sub: 'один → сотни', apply: { effect: 'doubler', effectOn: true, zoneH: 40, count: 50, speed: 1, size: 1, palette: 2 } },
     { name: '🚪 Ворота ×10', sub: 'поток шариков', apply: { effect: 'gates', effectOn: true, zoneH: 40, count: 60, speed: 1, size: 1, palette: 3 } },
@@ -105,7 +110,7 @@
   function applyExportPerf() {
     const perf = exportPerfOverride
       ? EXPORT_FX_PERF[exportPerfOverride]
-      : (EXPORT_FX_PERF[state.expFxQuality] || EXPORT_FX_PERF.fast);
+      : (state.expFxQuality === 'full' ? null : EXPORT_FX_PERF.fast);
     window.FX.setPerf(perf);
     if (typeof fxWorkerSetPerf === 'function') fxWorkerSetPerf(perf);
   }
@@ -127,6 +132,8 @@
   function fxSettings() {
     return {
       count: state.effect === 'spiral-multiply' ? state.spiralMult : state.count,
+      story: state.story, baseSpeed: state.speed, duration: Math.max(0,trimEndEff()-state.trimStart),
+      pressMaterial: state.pressMaterial, pressCycles: state.pressCycles, pressSlow: state.pressSlow, pressSeed: state.pressSeed,
       multiplier: state.spiralMult,
       speed: state.speed * mutateSpeedFactor, size: state.size,
       color1: state.color1, color2: state.color2, bg: state.fxBg,
@@ -186,7 +193,7 @@
     if (fxWorker.worker) return;
     if (typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined') return;
     try {
-      const worker = new Worker('fx-worker.js?v=19');
+      const worker = new Worker('fx-worker.js?v=25');
       fxWorker.worker = worker;
       worker.onmessage = event => {
         const msg = event.data || {};
@@ -699,7 +706,7 @@
   }
 
   /* ---------- настройки: сохранение ---------- */
-  const SETTING_KEYS = ['effectOn','effect','zoneH','count','spiralMult','speed','size','zoneAlpha','color1','color2','fxBg',
+  const SETTING_KEYS = ['pressMaterial','pressCycles','pressSlow','pressSeed','videoLanguage','effectOn','effect','story','zoneH','count','spiralMult','speed','size','zoneAlpha','color1','color2','fxBg',
     'bgMode','bgColor','vidScale','vidX','vidY','fitMode','title','titleSize','titleColor','titleBg','titleBgOn','watermark',
     'soundOn','soundVol','soundSet','mutateOn','mutateEvery','previewQuality','expFxQuality'];
   function collectSettings() {
@@ -723,7 +730,7 @@
       $('expFps').value = String(o.expFps) === '60' ? '60' : '30'; // только 30/60, никакого авто-24
       if (o.expBitrate) $('expBitrate').value = String(Math.min(25000000, +o.expBitrate || 8000000));
       if (o.expProfile && $('expProfile')) $('expProfile').value = o.expProfile;
-      if (o.expEngine) $('expEngine').value = o.expEngine;
+      $('expEngine').value = 'ffmpeg';
     } else {
       // Миграция старых настроек: раньше сохранялись 60 fps и «быстрый»
       // движок без аппаратного энкодера — экспорт шёл 0.4× и вешал UI.
@@ -732,10 +739,9 @@
       $('expFps').value = '30';
       $('expBitrate').value = '8000000';
       if ($('expProfile')) $('expProfile').value = 'standard';
-      $('expEngine').value = 'auto';
+      $('expEngine').value = 'ffmpeg';
     }
-    if (o.expFormat) $('expFormat').value = o.expFormat;
-    if (o.expRes && $('expRes')) $('expRes').value = o.expRes;
+
     syncUIFromState();
     updateEngineHint();
   }
@@ -751,12 +757,14 @@
   function buildEffectsGrid() {
     const grid = $('effectsGrid');
     grid.innerHTML = '';
+    const group = $('fxGroup').value;
     window.FX.list.forEach(fx => {
+      if (group !== 'all' && !!fx.challenge !== (group === 'new')) return;
       const b = document.createElement('button');
       b.className = 'fx-btn' + (state.effect === fx.id && state.effectOn ? ' active' : '');
       b.innerHTML = `<span class="ico">${fx.icon}</span>${fx.name}`;
       b.onclick = () => {
-        if (state.effect !== fx.id) { if (window.FX.keepOnly) window.FX.keepOnly(fx.id); fxWorkerPost({ type: 'keepOnly', effect: fx.id }); fxWorkerReset(); }
+        if (state.effect !== fx.id) { fxTime = 0; if (window.FX.keepOnly) window.FX.keepOnly(fx.id); fxWorkerPost({ type: 'keepOnly', effect: fx.id }); fxWorkerReset(); }
         state.effect = fx.id; state.effectOn = true;
         $('effectOn').checked = true;
         buildEffectsGrid(); syncCountControl(); autosave();
@@ -790,6 +798,9 @@
       b.onclick = () => {
         const a = t.apply;
         if (a.effect) state.effect = a.effect;
+        if (a.effect==='press') {
+          state.pressCycles=0; state.pressMaterial='mix'; state.pressSeed=0; state.pressSlow=true; fxTime=0;
+        }
         state.effectOn = a.effectOn !== false;
         if (a.zoneH) state.zoneH = a.zoneH;
         if (a.count) state.count = a.count;
@@ -809,22 +820,38 @@
 
   function syncCountControl() {
     const slider = $('fxCount');
+    const labels = {knockout:'Вариант гонки',lava:'Платформы',slice:'Срезы',territory:'Вариант поля',
+      domino:'Костяшки',evolution:'Удары на уровень',prison:'Удары на стену',race:'Кольца за раунд'};
+    $('pressSettings').hidden=state.effect!=='press';
+    $('pressMaterial').value=state.pressMaterial;
+    $('pressShuffle').hidden=state.pressMaterial!=='mix'||state.pressCycles===1;
+    $('pressSlow').checked=state.pressSlow;
+    $('pressCycles').value=state.pressCycles;
+    $('pressCountVal').textContent=state.pressCycles || 'Авто';
+    const fixed = ['press','maze','sand','fill','merge'].includes(state.effect);
+    slider.hidden = slider.previousElementSibling.hidden = fixed;
     if (state.effect === 'spiral-multiply') {
       state.spiralMult = Math.max(2, Math.min(10, Math.round(state.spiralMult) || 3));
-    if (!PREVIEW_QUALITY[state.previewQuality]) state.previewQuality = 'balanced';
       $('countLabel').textContent = 'Множитель';
       slider.min = 2; slider.max = 10; slider.step = 1;
       slider.value = state.spiralMult;
       $('countVal').textContent = '×' + state.spiralMult;
     } else {
-      $('countLabel').textContent = 'Количество колец / шариков';
-      slider.min = 5; slider.max = 200; slider.step = 1;
+      const limits = {lava:[2,10,60],slice:[3,6,45],domino:[3,8,22,4],
+        evolution:[6,4,14],prison:[6,3,12],race:[5,4,12]};
+      $('countLabel').textContent = labels[state.effect] || 'Количество колец / шариков';
+      const [div,min,max,mul=1] = limits[state.effect] || [1,5,200];
+      slider.min = min*div; slider.max = max*div; slider.step = div;
       slider.value = state.count;
-      $('countVal').textContent = state.count;
+      $('countVal').textContent = Math.max(min,Math.min(max,Math.round(state.count/div)))*mul;
     }
   }
 
   function syncUIFromState() {
+    $('videoLanguage').value = state.videoLanguage;
+    state.videoLanguage = $('videoLanguage').value;
+    $('story').checked = state.story;
+    $('fxGroup').value = 'all';
     $('effectOn').checked = state.effectOn;
     $('zoneH').value = state.zoneH; $('zoneVal').textContent = state.zoneH + '%';
     syncCountControl();
@@ -910,7 +937,7 @@
       $('stageInfo').textContent = `${state.queue[i].name} · ${video.videoWidth}×${video.videoHeight} · ${fmt(d)} сек`;
       updateTrimLabel();
       video.currentTime = 0.01;
-      playVideo();
+      if (!state.exporting) playVideo();
     };
     updateExportButtons();
   }
@@ -919,7 +946,7 @@
     $('btnExport').disabled = !has || state.exporting;
     $('btnExport2').disabled = !has || state.exporting;
     $('btnExportAll').disabled = !state.queue.length || state.exporting;
-    $('btnPlay').disabled = !has;
+    $('btnPlay').disabled = !has || state.exporting;
     $('btnMute').disabled = !has;
   }
   let loopSeekAt = 0;
@@ -1160,9 +1187,9 @@
     osc.onended = () => { activeVoices = Math.max(0, activeVoices - 1); };
     osc.start(t0); osc.stop(t0 + dur + 0.03);
   }
-  function noiseHit(dur, vol, freq) {
+  function noiseHit(dur, vol, freq, delay=0) {
     if (!audioCtx || !noiseBuf || activeVoices >= 9) return;
-    const t0 = audioCtx.currentTime;
+    const t0 = audioCtx.currentTime + delay;
     const src = audioCtx.createBufferSource();
     src.buffer = noiseBuf;
     const f = audioCtx.createBiquadFilter();
@@ -1187,6 +1214,45 @@
     else if (type === 'escape') { const b = noteFreq(pitch, 440); [0, 4, 7, 12].forEach((st, i) => toneFn(b * Math.pow(2, st / 12), 0.34, 0.20, null, i * 0.055)); }
     else if (type === 'double') { const b = noteFreq(pitch, 494); toneFn(b, 0.14, 0.16); toneFn(b * 1.5, 0.18, 0.16, null, 0.05); }
     else if (type === 'gate') toneFn(noteFreq(pitch, 587), 0.22, 0.17);
+    else if (type === 'hydraulic') { noiseFn(.2,.08,480); toneFn(84,.19,.09,'sine'); }
+    else if (type === 'stress') {
+      noiseFn(.085,.12,2300);noiseFn(.069,.085,3100,.103);noiseFn(.064,.102,2150,.143);
+    }
+    else if (type === 'crack') {
+      noiseFn(.21,.32,2850); toneFn(92,.26,.27,'sine'); toneFn(1740,.18,.06,'triangle',.034);
+    }
+    else if (type === 'rattle' || type === 'coins' || type === 'chime') {
+      // Первый хруст оболочки и серия асинхронных отскоков.
+      const coins=type==='coins', glass=type==='chime';
+      noiseFn(.18,.27,glass?4200:2600);
+      toneFn(93,.21,.23,'sine');
+      [.054,.103,.155,.235,.324,.45].forEach((delay,i)=>{
+        const pitch=[1,.72,1.31,.86,1.11,.69][i];
+        if(glass || coins) toneFn((glass?2330:1660)*pitch,glass?.25:.14,.071-i*.007,'sine',delay);
+        else noiseFn(.058,.21-i*.019,900+pitch*1280,delay);
+      });
+    }
+    else if (type === 'zap') {
+      toneFn(78,.28,.24,'sine');
+      noiseFn(.2,.3,3100);
+      [.02,.084,.12,.19,.32].forEach((delay,i)=>noiseFn(.043,.21-i*.018,1100+i*722,delay));
+    }
+    else if (type === 'snap' || type === 'clack') {
+      noiseFn(.09,.28,1850);
+      toneFn(type==='snap'?133:245,.13,.21,'triangle');
+      [.055,.131,.23,.33].forEach((delay,i)=>noiseFn(.075,.22-i*.03,880+i*437,delay));
+    }
+    else if (type === 'blast' || type === 'rumble') {
+      toneFn(61,.58,.33,'sine');
+      noiseFn(.22,.38,type==='blast'?1230:485);
+      [.09,.17,.27,.39].forEach((delay,i)=>noiseFn(.2,.28-i*.043,640-i*94,delay));
+    }
+    else if (type === 'crumple') { noiseFn(.18,.23,1200); toneFn(182,.12,.17,'triangle'); }
+    else if (type === 'splat') {
+      noiseFn(.23,.27,580); toneFn(65,.3,.28,'sine');
+      [.034,.075,.123,.216].forEach((delay,i)=>noiseFn(.089,.16-i*.017,930+i*416,delay));
+    }
+    else if (type === 'boing') { toneFn(149,.19,.18,'sine'); toneFn(267,.12,.10,'sine',.04); }
     else if (type === 'break') noiseFn(0.11, 0.20, 700 + (pitch || 0) * 900);
     else if (type === 'absorb') { const b = 620; toneFn(b, 0.28, 0.16, 'sine'); toneFn(b * 0.5, 0.34, 0.14, 'sine', 0.07); }
     else if (type === 'eat') toneFn(noteFreq(pitch, 659), 0.15, 0.18);
@@ -1194,7 +1260,7 @@
   }
   const FX_SOUND_MIN_GAP = { bounce: 55, peg: 45, double: 90, break: 80, note: 0 };
   function playFxSound(type, pitch) {
-    if (!state.soundOn || !state.effectOn) return;
+    if (!state.soundOn || (!state.effectOn && !pressDemo.open)) return;
     if (!audioCtx || audioCtx.state !== 'running') return;
     const now = performance.now();
     // троттлинг: при сотнях шариков не превращаемся в кашу
@@ -1203,7 +1269,7 @@
     lastSoundAt[type] = now;
     fxSoundRecipe(type, pitch,
       (f, d, v, t, dl) => tone(f, d, v, t, dl),
-      (d, v, f) => noiseHit(d, v, f));
+      (d, v, f, dl) => noiseHit(d, v, f, dl));
   }
   // офлайн-экспорт перехватывает события сюда: {type, pitch, t}
   let fxSoundSink = null;
@@ -1398,6 +1464,10 @@
         ctx.restore();
       }
     });
+    drawLabels(forExport, vidH);
+    if (state.safeZones && !forExport) drawSafeZones();
+  }
+  function drawLabels(forExport, vidH) {
     // заголовок
     if (state.title.trim()) drawTitle();
     // водяной знак
@@ -1413,7 +1483,17 @@
       ctx.fillText(state.watermark.trim(), W - 34, yPos);
       ctx.restore();
     }
-    if (state.safeZones && !forExport) drawSafeZones();
+  }
+  async function labelPng(height) {
+    const layer = document.createElement('canvas');
+    layer.width = W; layer.height = H;
+    const saved = ctx;
+    try {
+      ctx = layer.getContext('2d');
+      drawLabels(true, H-height);
+    } finally { ctx = saved; }
+    return new Promise((resolve,reject) => layer.toBlob(blob =>
+      blob ? resolve(blob) : reject(new Error('Не удалось собрать слой текста')), 'image/png'));
   }
   let titleCache = { key: '', shown: [], widest: 0 };
   function drawTitle() {
@@ -1549,7 +1629,7 @@
   };
   function loop(ts) {
     requestAnimationFrame(loop);
-    if (state.fastExporting || (state.exporting && !rtExport.active) || document.hidden) {
+    if (pressDemo.open || state.fastExporting || (state.exporting && !rtExport.active) || document.hidden) {
       // экспорт/скрытая вкладка не участвуют в замерах предпросмотра и не
       // копят долг планировщика: после возврата расписание начнётся заново
       lastRenderTs = 0;
@@ -1599,8 +1679,10 @@
     const intervalMs = lastRenderTs ? ts - lastRenderTs : targetMs;
     const dt = Math.min(0.1, Math.max(0, intervalMs / 1000));
     lastRenderTs = ts;
-    stepMutations(dt);
-    fxTime += dt * state.speed * mutateSpeedFactor;
+    if (!state.story || !duration() || !video.paused) {
+      stepMutations(dt);
+      fxTime += dt * state.speed * mutateSpeedFactor;
+    }
     checkVideoLoop();
     const drawT0 = performance.now();
     try { drawFrame(false); } catch (e) { diag.renderError('preview drawFrame: ' + errText(e)); }
@@ -2187,7 +2269,42 @@
   }
   let exportCancel = false;
 
+  // MediaRecorder не принимает язык. Меняем только два байта mdhd
+  // каждой дорожки MP4. Данные кадров остаются в исходном Blob.
+  async function tagRecording(blob, language) {
+    if (!/^[a-z]{3}$/.test(language)) return blob;
+    const code = [...language].reduce((n,c) => n*32+c.charCodeAt(0)-96,0);
+    const parts = [];
+    let last = 0;
+    async function visit(start, end, depth) {
+      for (let pos=start; pos+8<=end;) {
+        const data = new DataView(await blob.slice(pos, Math.min(pos+48,end)).arrayBuffer());
+        const type = String.fromCharCode(...new Uint8Array(data.buffer,4,4));
+        let size = data.getUint32(0) || end-pos;
+        const header = size===1 ? 16 : 8;
+        if (header===16) size=Number(data.getBigUint64(8));
+        if (size<header || size>end-pos) throw Error('Некорректный блок MP4');
+        if (type===['moov','trak','mdia','mdhd'][depth]) {
+          if (depth<3) await visit(pos+header,pos+size,depth+1);
+          else {
+            const version=data.getUint8(header);
+            const offset=header+(version===1 ? 32 : 20);
+            if (version>1 || offset+2>size) throw Error('Неизвестный формат mdhd');
+            parts.push(blob.slice(last,pos+offset),new Uint8Array([code>>8,code&255]));
+            last=pos+offset+2;
+          }
+        }
+        if (!depth && type==='moov') break;
+        pos+=size;
+      }
+    }
+    await visit(0,blob.size,0);
+    if (!last) throw Error('Нет дорожек MP4');
+    return new Blob([...parts,blob.slice(last)],{type:blob.type});
+  }
+
   async function exportOneRealtime(index) {
+    const language = state.videoLanguage;
     const q = state.queue[index];
     if (!q) return false;
     clearQueueError(q);
@@ -2337,13 +2454,17 @@
       showExportError(q);
       return false;
     }
-    const blob = new Blob(chunks, { type: mime.split(';')[0] });
+    let blob = new Blob(chunks, { type: mime.split(';')[0] });
     if (!blob.size) {
       setQueueError(q, 'запись дала пустой файл', 'mimeType: ' + mime + ', кадров нарисовано: ' + rtExport.drawn);
       showExportError(q);
       return false;
     }
     const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+    if (language && ext === 'mp4') {
+      try { blob = await tagRecording(blob, language); }
+      catch (err) { toast('MP4 сохранится без метки языка. ' + errText(err)); }
+    } else if (language) toast('WebM не поддерживает выбор языка в этом редакторе');
     const badDur = await checkExportDuration(blob, total);
     if (badDur !== null) {
       setQueueError(q, `браузер записал файл с битой длительностью: ${badDur.toFixed(1)} сек вместо ${total.toFixed(1)}`,
@@ -2444,23 +2565,12 @@
     return !!ffmpegHealth;
   }
   function updateEngineHint() {
-    const engine = $('expEngine').value;
-    const ok = fastExportSupported();
     const ff = ffmpegHealth;
-    $('engineHint').textContent =
-      engine === 'ffmpeg'
-        ? ff ? `🎞 Стабильный экспорт через локальный ffmpeg (${ff.encoder === 'h264_vaapi' ? 'аппаратный энкодер видеокарты' : 'libx264'}): кадры считаются офлайн, каждый гарантированно в файле, 30 fps ровно. Готовый файл также ляжет в папку exports на сервере.`
-             : '⚠ Локальный сервер не найден. Запусти сайт одной командой: python3 server.py (или ./start.sh), затем открой http://localhost:8000. Realtime сам не включится.'
-        : engine === 'realtime'
-          ? 'Обычный движок пишет в реальном времени: ролик на 40 секунд пишется 40 секунд. Вкладку не сворачивать.'
-          : engine === 'auto'
-            ? ff ? `🤖 Авто: локальный сервер найден, экспортирую через ffmpeg (${ff.encoder === 'h264_vaapi' ? 'аппаратно' : 'libx264'}). Это стабильный офлайн-рендер: кадров не теряется, файл не дёргается.`
-                 : '🤖 Авто: локального сервера нет, поэтому офлайн WebCodecs. Даже если медленно, в realtime сам не уйду и качество не срежу. Для ffmpeg запусти: python3 server.py'
-            : !ok
-              ? '⚠ Этот браузер не умеет WebCodecs (нужен Chrome/Edge и localhost или https). Realtime сам не включится, выбери его вручную, если нужен именно он.'
-              : '⚡ Покадровый офлайн-рендер через WebCodecs, на выходе MP4 (H.264 + AAC). Без аппаратного энкодера может быть медленнее реального времени, но кадры и качество не режутся.';
-    $('expFormat').disabled = engine === 'fast' || engine === 'ffmpeg';
-    $('formatHint').style.opacity = (engine === 'fast' || engine === 'ffmpeg') ? '0.45' : '';
+    $('engineHint').textContent = ff
+      ? 'FFmpeg · '+(ff.encoder==='h264_vaapi'?'аппаратное кодирование VAAPI':'libx264')+
+        ' · 1080×1920. Простые сцены собираются на сервере. Для сложных слоёв используется полная отрисовка.'
+      : 'Запусти python3 server.py и открой http://localhost:8000. Для экспорта нужен FFmpeg.';
+    $('expFormat').disabled = true;
   }
 
   // Есть ли аппаратный H.264-энкодер на 1080×1920. prefer-hardware без
@@ -2872,7 +2982,7 @@
         lastAt[ev.type] = ev.t;
         fxSoundRecipe(ev.type, ev.pitch,
           (f, d, v, t, dl) => toneAt(f, d, v, t, ev.t + (dl || 0)),
-          (d, v, f) => noiseAt(d, v, f, ev.t));
+          (d, v, f, dl) => noiseAt(d, v, f, ev.t + (dl || 0)));
       }
       hasAny = true;
     }
@@ -2971,11 +3081,12 @@
         hardwareAcceleration,
         latencyMode: 'realtime', // без lookahead: быстрее, качество на шортсах то же
       });
-      output.addVideoTrack(videoSource, { frameRate: fps });
+      const language = state.videoLanguage ? {languageCode: state.videoLanguage} : {};
+      output.addVideoTrack(videoSource, { frameRate: fps, ...language });
       let audioSource = null;
       if (wantAudio && canAac) {
         audioSource = new MB.AudioBufferSource({ codec: 'aac', bitrate: 192000 });
-        output.addAudioTrack(audioSource);
+        output.addAudioTrack(audioSource, language);
       }
       await output.start();
 
@@ -3201,8 +3312,7 @@
   // Raw BGRA вместо JPEG: Chrome не умеет VideoFrame.copyTo в I420 из
   // canvas (только RGB-форматы), поэтому шлём сырой BGRA одним потоком,
   // а в YUV BT.709 конвертирует ffmpeg. Промежуточного сжатия с
-  // потерями нет; цена — 8,3 МБ/кадр по localhost, окно подтверждений
-  // WebSocket не даёт браузеру убежать вперёд и съесть память.
+  // потерями нет. Этот путь нужен для полной отрисовки слоёв в браузере.
   async function probeRawFrameSupport() {
     try {
       if (typeof VideoFrame === 'undefined' || typeof ReadableStream === 'undefined') return null;
@@ -3242,75 +3352,89 @@
       frame.close();
     }
   }
-  // Поток кадров — WebSocket с окном подтверждения: сервер подтверждает
-  // каждый кадр, клиент держит не больше 2 неподтверждённых. Fetch
-  // chunked-stream в Chrome буферизовал кадры без backpressure и съедал
-  // гигабайты RAM на тесте, поэтому здесь честный ack-протокол.
-  function startFrameStream(sessionId) {
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(proto + '//' + location.host +
-      '/api/export/' + sessionId + '/frames-ws');
-    ws.binaryType = 'arraybuffer';
-    let sent = 0, acked = 0, failure = null;
-    const waiters = [];
-    const wake = () => { while (waiters.length) waiters.shift()(); };
-    const opened = new Promise((resolve, reject) => {
-      ws.onopen = resolve;
-      ws.onerror = () => reject(new Error('WebSocket потока кадров не открылся'));
-    });
-    opened.catch(() => {});
-    ws.onmessage = event => {
-      try {
-        const msg = JSON.parse(event.data);
-        if (msg.error) {
-          failure = new Error(msg.error);
-          if (msg.logUrl) { failure.logUrl = msg.logUrl; failure.logFile = msg.logFile; }
-        }
-        else if (typeof msg.frames === 'number') acked = msg.frames;
-      } catch (e) {}
-      wake();
-    };
-    ws.onclose = () => {
-      if (acked < sent && !failure) failure = new Error('поток кадров закрылся раньше времени');
-      wake();
-    };
-    async function waitWindow() {
-      await opened;
-      while (!failure && sent - acked >= 2) {
-        if (exportCancel) throw new Error('экспорт отменён');
-        await new Promise(r => { waiters.push(r); setTimeout(r, 250); });
-      }
-      if (failure) throw failure;
+  // Один пакет в пути, один собирается. POST не требует WebSocket-маскирования
+  // нескольких мегабайт на каждый кадр. Подтверждение сохраняет порядок и лимит RAM.
+  function batchFrameStream(sessionId, frameSize) {
+    const limit = Math.max(1, Math.min(4, Math.floor(12*1024*1024/frameSize)));
+    let batch = [], sent = 0, pending = Promise.resolve();
+    const controller = new AbortController();
+    async function flush() {
+      await pending;
+      if (!batch.length) return;
+      const first = sent;
+      sent += batch.length;
+      const body = new Blob(batch);
+      batch = [];
+      pending = fetch('/api/export/'+sessionId+'/batch', {
+        method:'POST', body, signal:controller.signal, headers:{'X-First-Frame':String(first)},
+      }).then(async r => {
+        const j = await r.json();
+        if (!r.ok || !j.ok || j.frames !== sent) throw new Error(j.error || 'Нарушен порядок кадров');
+      });
+      pending.catch(()=>{});
     }
     return {
       async write(bytes) {
-        await waitWindow();
-        ws.send(bytes);
-        sent++;
+        if (bytes.byteLength !== frameSize) throw new Error('Изменился размер кадра во время экспорта');
+        batch.push(bytes);
+        if (batch.length >= limit) await flush();
       },
-      async close() {
-        await opened;
-        while (!failure && acked < sent) {
-          await new Promise(r => { waiters.push(r); setTimeout(r, 250); });
-        }
-        try { ws.close(); } catch (e) {}
-        if (failure) throw failure;
-        return { ok: true, frames: acked };
-      },
-      abort() {
-        failure = failure || new Error('экспорт отменён');
-        try { ws.close(); } catch (e) {}
-        wake();
-      },
+      async close() { await flush(); await pending; },
+      abort() { controller.abort(); batch=[]; },
     };
   }
 
-  // Возвращает entry/false, null = сервера нет. Realtime сам не включаем:
-  // вызывающий код покажет ошибку и предложит выбрать движок вручную.
+  function nativeLayout() {
+    if (!ffmpegHealth.nativeCompose || state.banners.length || (state.effectOn && state.zoneAlpha!==100) ||
+        !video.videoWidth || !video.videoHeight) return null;
+    return {
+      labels:!!(state.title.trim() || state.watermark.trim()),
+      sourceW:video.videoWidth, sourceH:video.videoHeight,
+      fxHeight:state.effectOn ? 2*Math.round(H*state.zoneH/200) : 0,
+      fill:state.fitMode==='fill', zoom:state.vidScale, x:state.vidX, y:state.vidY,
+      bg:state.bgMode, color:state.bgMode==='color' ? state.bgColor : '#000000',
+    };
+  }
+
+  // Закрепляем один рендерер на весь ролик, чтобы физика не начиналась
+  // заново в середине экспорта при задержке ответа воркера.
+  function zoneRenderer(height) {
+    const useWorker = fxWorker.ready && !fxWorker.busy;
+    let g;
+    if (!useWorker) {
+      const area = document.createElement('canvas');
+      area.width=W; area.height=height;
+      g=area.getContext('2d',{alpha:false,willReadFrequently:true});
+    }
+    return async (time, pos) => {
+      let pixels;
+      if (useWorker) {
+        const frame = await requestFxFrame(height,1,time,pos,true);
+        if (!frame) throw new Error('Воркер не вернул кадр эффекта');
+        for (const snd of frame.sounds) fxSoundSink(snd.type,snd.pitch);
+        pixels = new Uint8Array(frame.buffer);
+      } else {
+        window.FX.draw(state.effect,g,0,0,W,height,time,fxSettings(),pos);
+        pixels = g.getImageData(0,0,W,height).data;
+      }
+      const rgb = parseInt(state.color1.slice(1),16);
+      new Uint32Array(pixels.buffer,0,W*6).fill(0xff000000 | (rgb&255)<<16 | rgb&0xff00 | rgb>>>16);
+      return pixels;
+    };
+  }
+
+  // Повтор остаётся на FFmpeg, без захвата экрана в реальном времени.
   async function exportOneFfmpeg(index) {
+    const result = await runFfmpeg(index, false);
+    if (result !== 'retry' || exportCancel) return result === 'retry' ? false : result;
+    toast('Повторяю через FFmpeg с полной отрисовкой в браузере');
+    return runFfmpeg(index, true);
+  }
+  async function runFfmpeg(index, compatibility) {
     const q = state.queue[index];
     if (!q) return false;
     if (!(await probeFfmpegServer())) return null;
+    if (!ffmpegHealth.nativeCompose) throw new Error('Перезапусти python3 server.py для обновления FFmpeg-экспорта');
     state.exporting = true;
     state.fastExporting = true;
     exportCancel = false;
@@ -3326,17 +3450,20 @@
       return value;
     };
     let MB = null;
-    try { MB = await loadMediabunny(); } catch (e) { /* seek-фолбэк ниже */ }
+
     const fps = exportFps();
     const bitrate = exportBitrate();
     const profile = exportProfile();
     setExportMetrics({ actualEngine: 'ffmpeg', fps, bitrate, profile, width: W, height: H });
-    if (index !== state.current) {
-      loadVideo(index);
-      await new Promise(res => {
-        const check = () => (video.readyState >= 2 && duration()) ? res() : setTimeout(check, 120);
-        check();
-      });
+    if (index !== state.current) loadVideo(index);
+    const deadline = performance.now()+30000;
+    while (video.readyState<1 || !duration()) {
+      if (exportCancel) return bail(false);
+      if (video.error || performance.now()>deadline) {
+        setQueueError(q, 'Не удалось прочитать длительность исходника');
+        return bail(false);
+      }
+      await new Promise(resolve=>setTimeout(resolve,80));
     }
     const { trimStart, totalDur, totalFrames, timestamps } = exportFramePlan(fps);
     if (!(totalDur > 0.05)) {
@@ -3349,21 +3476,27 @@
     const savedColors = [state.color1, state.color2, state.fxBg];
     const savedMut = { timer: mutateTimer, factor: mutateSpeedFactor, target: mutateSpeedTarget, mix: colorMix };
     let source = null, bannerPrep = null, sessionId = null;
+    const layout = compatibility ? null : nativeLayout();
+    if (!layout) {
+      try { MB = await loadMediabunny(); } catch (e) { /* seek-фолбэк ниже */ }
+    }
+    let canRetry = false;
     applyExportPerf();
-    const exportCanvas = typeof OffscreenCanvas !== 'undefined'
+    const exportCanvas = layout ? null : typeof OffscreenCanvas !== 'undefined'
       ? new OffscreenCanvas(W, H) : canvas;
     if (exportCanvas === canvas) applyFullSize();
     const prevCtx = ctx;
-    if (exportCanvas !== canvas) ctx = exportCanvas.getContext('2d', { alpha: false });
+    if (exportCanvas && exportCanvas !== canvas) ctx = exportCanvas.getContext('2d', { alpha: false });
     const fxEvents = [];
     let curFrameT = 0;
     const t0 = performance.now();
     let frameStream = null;
     try {
-      const rawFrames = await probeRawFrameSupport();
+      const rawFrames = layout ? 'rgba' : await probeRawFrameSupport();
       const start = await ffApi('/api/export/start', {
         fps, bitrate, profile, totalFrames, duration: totalDur, trimStart,
-        frameFormat: rawFrames || 'jpeg', width: W, height: H,
+        layout, software: compatibility, frameFormat: rawFrames || 'rgba', width: W, height: H,
+        videoLanguage: state.videoLanguage,
         wantSourceAudio: $('expAudio').checked,
         filename: makeExportFilename(q.name, 'mp4'),
         sourceName: q.name, engine: 'ffmpeg',
@@ -3374,8 +3507,8 @@
         currentExportLog.serverLogUrl = start.logUrl;
         currentExportLog.serverLogFile = start.logFile;
       }
-      setExportMetrics({ encoder: start.encoder, frameFormat: rawFrames || 'jpeg' });
-      exportLogEvent(`ffmpeg: сессия ${sessionId}, энкодер ${start.encoder}, кадры ${rawFrames || 'jpeg'}, лог ${start.logFile || '?'}`);
+      setExportMetrics({ encoder: start.encoder, frameFormat: rawFrames || 'rgba' });
+      exportLogEvent(`ffmpeg: сессия ${sessionId}, энкодер ${start.encoder}, кадры ${rawFrames || 'rgba'}, лог ${start.logFile || '?'}`);
       $('exportText').textContent = '🎞 Загружаю исходник на локальный сервер…';
       const ext = (q.name.match(/\.[^.]+$/) || ['.mp4'])[0];
       await fetch('/api/export/' + sessionId + '/source', {
@@ -3388,16 +3521,33 @@
           throw err;
         }
       });
+      canRetry = !compatibility && (!!layout || start.encoder === 'h264_vaapi');
+      if (layout && layout.labels) {
+        await ffApi('/api/export/'+sessionId+'/labels', await labelPng(layout.fxHeight), false);
+      }
       await ffApi('/api/export/' + sessionId + '/begin', null, true);
-      if (rawFrames) frameStream = startFrameStream(sessionId);
-
-      if (MB) {
+      const sendHeight = layout ? layout.fxHeight : H;
+      if (sendHeight) frameStream = batchFrameStream(sessionId, W*sendHeight*4);
+      if (!sendHeight) {
+        // Без эффекта нет запросов кадров, во время кодирования оставляем отмену доступной.
+        $('exportText').textContent = 'FFmpeg кодирует исходник…';
+        while (!exportCancel) {
+          const status = await ffApi('/api/export/'+sessionId+'/progress', null, true);
+          $('exportFill').style.width = Math.min(99,Math.round(status.frames*100/totalFrames))+'%';
+          if (status.done) break;
+          await new Promise(resolve=>setTimeout(resolve,300));
+        }
+      }
+      if (layout) {
+        source = {stats:null,close(){}};
+        exportLogEvent('Нативный FFmpeg, байт от браузера на кадр: '+(W*sendHeight*4));
+      } else if (MB) {
         try { source = await openMbFrameSource(MB, q.file, timestamps, fps); }
         catch (e) { source = await openSeekFrameSource(q, trimStart, fps); }
       } else {
         source = await openSeekFrameSource(q, trimStart, fps);
       }
-      bannerPrep = await prepareBannerFrames();
+      if (!layout) bannerPrep = await prepareBannerFrames();
       window.FX.reset();
       fxWorkerReset();
       fxTime = 0;
@@ -3416,47 +3566,44 @@
       // пайплайн: декод следующего кадра параллельно с отправкой текущего
       let nextFrPromise = source.prefetch ? source.next(0) : null;
       if (nextFrPromise) nextFrPromise.catch(() => {});
-      let sendPromise = Promise.resolve();
-      for (let i = 0; i < totalFrames; i++) {
+      const renderZone = layout && sendHeight ? zoneRenderer(sendHeight) : null;
+      for (let i = 0; sendHeight && i < totalFrames; i++) {
         if (exportCancel) break;
         const frameT0 = performance.now();
         curFrameT = i / fps;
-        const fr = source.prefetch ? await nextFrPromise : await source.next(i);
-        if (source.prefetch && i + 1 < totalFrames) {
-          nextFrPromise = source.next(i + 1);
-          nextFrPromise.catch(() => {});
-        }
-        const bannerDrawables = new Map();
-        for (const b of state.banners) {
-          if (b.kind === 'video' && b.el.duration) await seekTo(b.el, curFrameT % b.el.duration, { strict: false, fps });
-          else {
-            const d = bannerDrawableAt(bannerPrep, b, curFrameT);
-            if (d) bannerDrawables.set(b.id, d);
-          }
-        }
         stepMutations(1 / fps);
         fxTime += (1 / fps) * state.speed * mutateSpeedFactor;
-        const zonePx = state.effectOn ? Math.round(H * state.zoneH / 100) : 0;
-        const fxFrame = await renderFxFrameForExport(
-          zonePx, fxTime, totalFrames > 1 ? i / (totalFrames - 1) : 0);
-        if (fxFrame && fxSoundSink) {
-          fxFrame.sounds.forEach(snd => fxSoundSink(snd.type, snd.pitch));
-        }
-        drawFrame(true, {
-          w: fr.w, h: fr.h, t: curFrameT, frameIndex: i,
-          progress: totalFrames > 1 ? i / (totalFrames - 1) : 0,
-          drawTo: fr.drawTo, bannerDrawables,
-          fxFrame: fxFrame || null,
-        });
-        if (frameStream) {
-          await frameStream.write(await canvasToRaw(exportCanvas));
+        if (renderZone) {
+          const pos = totalFrames>1 ? i/(totalFrames-1) : 0;
+          await frameStream.write(await renderZone(fxTime,pos));
         } else {
-          const blob = exportCanvas.convertToBlob
-            ? await exportCanvas.convertToBlob({ type: 'image/jpeg', quality: 0.94 })
-            : await new Promise(res => exportCanvas.toBlob(res, 'image/jpeg', 0.94));
-          await sendPromise;
-          sendPromise = ffApi('/api/export/' + sessionId + '/frame', blob, false);
-          sendPromise.catch(() => {});
+          const fr = source.prefetch ? await nextFrPromise : await source.next(i);
+          if (source.prefetch && i + 1 < totalFrames) {
+            nextFrPromise = source.next(i + 1);
+            nextFrPromise.catch(() => {});
+          }
+          const bannerDrawables = new Map();
+          for (const b of state.banners) {
+            if (b.kind === 'video' && b.el.duration) await seekTo(b.el, curFrameT % b.el.duration, { strict: false, fps });
+            else {
+              const d = bannerDrawableAt(bannerPrep, b, curFrameT);
+              if (d) bannerDrawables.set(b.id, d);
+            }
+          }
+          const zonePx = state.effectOn ? Math.round(H * state.zoneH / 100) : 0;
+          const fxFrame = await renderFxFrameForExport(
+            zonePx, fxTime, totalFrames > 1 ? i / (totalFrames - 1) : 0);
+          if (fxFrame && fxSoundSink) {
+            fxFrame.sounds.forEach(snd => fxSoundSink(snd.type, snd.pitch));
+          }
+          drawFrame(true, {
+            w: fr.w, h: fr.h, t: curFrameT, frameIndex: i,
+            progress: totalFrames > 1 ? i / (totalFrames - 1) : 0,
+            drawTo: fr.drawTo, bannerDrawables,
+            fxFrame: fxFrame || null,
+          });
+          const pixels = rawFrames ? await canvasToRaw(exportCanvas) : ctx.getImageData(0,0,W,H).data;
+          await frameStream.write(pixels);
         }
         sampleExportFrame(performance.now() - frameT0);
         if (performance.now() - lastYield > 32) {
@@ -3491,20 +3638,22 @@
         toast('Экспорт отменён');
         return false;
       }
-      await sendPromise;
       if (frameStream) await frameStream.close();
+      if (exportCancel) throw new Error('Экспорт отменён');
       // звук залипалки: офлайн-рендер в WAV, сервер подмешает в AAC
       if (state.soundOn && state.effectOn && fxEvents.length) {
         $('exportText').textContent = '🎞 Рендерю звук залипалки…';
         const fxBuf = await renderExportAudio(MB, q, null, trimStart, totalDur, fxEvents, { fxOnly: true });
         if (fxBuf) await ffApi('/api/export/' + sessionId + '/fxaudio', audioBufferToWav(fxBuf), false);
       }
+      if (exportCancel) throw new Error('Экспорт отменён');
       exportLogEvent('рендер экспорта: ' + JSON.stringify(exportRenderStatsObject()));
       $('exportText').textContent = '🎞 ffmpeg собирает MP4 и подмешивает звук…';
       const fin = await ffApi('/api/export/' + sessionId + '/finish', {
         sourceStats: source.stats || null, renderStats: exportRenderStatsObject(),
         clientLog: currentExportLog ? currentExportLog.lines.slice(-120) : [],
       }, true);
+      canRetry = false;
       sessionId = null;
       if (currentExportLog && fin.logUrl) {
         currentExportLog.serverLogUrl = fin.logUrl;
@@ -3518,7 +3667,10 @@
         eofRepeats: source.stats ? source.stats.eofRepeats : null,
         maxTimestampError: source.stats ? source.stats.maxTimestampError : null });
       exportLogEvent(`ffmpeg: файл собран ${fin.file}, кадров ${fin.frames}, размер ${fin.size}, лог ${fin.logFile || '?'}`);
-      const blob = await (await fetch(fin.download)).blob();
+      const response = await fetch(fin.download);
+      if (!response.ok) throw new Error('Не удалось получить готовый файл из exports: '+response.status);
+      const blob = await response.blob();
+      if (blob.size!==fin.size) throw new Error('Файл передан не полностью. Копия в exports: '+fin.file);
       const entry = await saveExportBlob(blob, q.name, 'mp4', totalDur);
       q.status = entry.status === 'error' ? '⚠ не сохранено'
         : 'готово ✓ MP4 🎞' + (source.stats && (source.stats.duplicates || source.stats.retries)
@@ -3550,6 +3702,13 @@
           currentExportLog.serverLogFile = cancelled.logFile;
         }
       }
+      if (exportCancel) {
+        q.status = 'отменено'; renderQueue(); return false;
+      }
+      if (canRetry) {
+        exportLogEvent('Сборка не удалась: '+errText(e)+'. Повтор через FFmpeg.');
+        return 'retry';
+      }
       setQueueError(q, 'ffmpeg-движок: ' + errText(e), e && e.stack ? String(e.stack).slice(0, 600) : '');
       showExportError(q, '⚠ ffmpeg-экспорт не удался');
       return false;
@@ -3576,59 +3735,18 @@
 
   async function exportOne(index, inBatch) {
     if (!inBatch) await ensureSaveReady();
-    const engine = $('expEngine').value;
+    const engine = 'ffmpeg';
     const q = state.queue[index];
     if (!q) return false;
     const log = createExportLog(q, engine);
     let result = false;
     try {
-      // Realtime — только явный выбор пользователя. Авто/ffmpeg/fast сами
-      // в realtime не уходят ни при медленности, ни при ошибке: качество
-      // и кадры не жертвуем ради скорости.
-      if (engine === 'realtime') {
-        result = await exportOneRealtime(index);
-      } else if (engine === 'ffmpeg' || engine === 'auto') {
-        clearQueueError(q);
-        const ff = await exportOneFfmpeg(index);
-        if (ff !== null) {
-          result = ff;
-        } else if (engine === 'ffmpeg') {
-          setExportMetrics({ actualEngine: 'ffmpeg (сервер не найден)' });
-          setQueueError(q, 'локальный сервер не найден',
-            'Запусти сайт одной командой: python3 server.py, затем открой http://localhost:8000. ' +
-            'Realtime сам не включаю: если нужен именно он, выбери «Обычный» вручную.');
-          showExportError(q, '⚠ ffmpeg-экспорт недоступен');
-          result = false;
-        } else {
-          exportLogEvent('локальный сервер не найден, авто уходит в WebCodecs');
-          toast('⚠ Локальный сервер не найден, экспортирую офлайн через WebCodecs без потери кадров. ' +
-            'Для ffmpeg запусти: python3 server.py', 9000);
-          clearQueueError(q);
-          const ok = await exportOneFast(index, { auto: true });
-          if (ok !== null && ok !== 'error') {
-            result = ok;
-          } else {
-            const reason = lastFastError || 'нет WebCodecs';
-            setQueueError(q, 'офлайн-экспорт недоступен: ' + reason,
-              'Realtime сам не включаю, чтобы не терять кадры и качество. ' +
-              'Запусти python3 server.py для ffmpeg или выбери «Обычный» движок вручную.');
-            showExportError(q, '⚠ Экспорт не удался');
-            result = false;
-          }
-        }
-      } else if (engine === 'fast') {
-        clearQueueError(q);
-        const ok = await exportOneFast(index, { auto: false });
-        if (ok !== null && ok !== 'error') {
-          result = ok;
-        } else {
-          const reason = lastFastError || 'нет WebCodecs';
-          setQueueError(q, 'офлайн-экспорт недоступен: ' + reason,
-            'Realtime сам не включаю, чтобы не терять кадры и качество. ' +
-            'Запусти python3 server.py для ffmpeg или выбери «Обычный» движок вручную.');
-          showExportError(q, '⚠ Экспорт не удался');
-          result = false;
-        }
+      clearQueueError(q);
+      result = await exportOneFfmpeg(index);
+      if (result === null) {
+        setQueueError(q, 'FFmpeg недоступен', 'Запусти python3 server.py и открой http://localhost:8000.');
+        showExportError(q, '⚠ FFmpeg недоступен');
+        result = false;
       }
     } catch (e) {
       setQueueError(q, 'экспорт упал: ' + errText(e), e && e.stack ? String(e.stack).slice(0, 600) : '');
@@ -3737,6 +3855,18 @@
     $('titleBgOn').onchange = e => { state.titleBgOn = e.target.checked; autosave(); };
     $('watermark').oninput = e => { state.watermark = e.target.value; autosave(); };
 
+    $('pressCycles').oninput=e=>{ state.pressCycles=+e.target.value; syncCountControl(); autosave(); };
+    $('pressMaterial').onchange=e=>{ state.pressMaterial=e.target.value; fxTime=0; syncCountControl(); autosave(); };
+    $('pressShuffle').onclick=()=>{
+      state.pressSeed=1+Math.floor(Math.random()*0xfffffffe);
+      fxTime=0; autosave(); toast('Новый порядок предметов сохранён');
+    };
+    $('pressSlow').onchange=e=>{ state.pressSlow=e.target.checked; autosave(); };
+    $('fxGroup').onchange = buildEffectsGrid;
+    $('story').onchange = e => {
+      state.story=e.target.checked;
+      window.FX.reset(); fxWorkerReset(); autosave();
+    };
     $('effectOn').onchange = e => { state.effectOn = e.target.checked; buildEffectsGrid(); autosave(); };
     $('zoneH').oninput = e => { state.zoneH = +e.target.value; $('zoneVal').textContent = state.zoneH + '%'; autosave(); };
     $('fxCount').oninput = e => {
@@ -3801,6 +3931,7 @@
     $('btnAddBanner').onclick = () => $('bannerInput').click();
     $('bannerInput').onchange = e => { addBanners(e.target.files); e.target.value = ''; };
 
+    $('videoLanguage').onchange = e => { state.videoLanguage = e.target.value; autosave(); };
     $('expEngine').onchange = () => { updateEngineHint(); autosave(); };
     if ($('expProfile')) $('expProfile').onchange = () => { updateEngineHint(); autosave(); };
     $('expFormat').onchange = () => { updateFormatHint(); autosave(); };
@@ -3856,12 +3987,113 @@
     };
 
     document.addEventListener('keydown', e => {
+      if (pressDemo.open) return;
       if (e.code === 'Space' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) {
         e.preventDefault();
         state.playing ? pauseVideo() : playVideo();
       }
     });
   }
+
+  // Крупный просмотр работает и без исходного видео. Пока открыт, обычный
+  // предпросмотр не конкурирует с ним за время рисования.
+  const pressDemo = $('pressDemo');
+  const catalogue=window.PressItems;
+  for(const [name,ids] of Object.entries(catalogue.groups)) {
+    const group=document.createElement('optgroup');
+    group.label=name;
+    for(const id of ids) group.appendChild(new Option(catalogue.items[id].title,id));
+    $('pressMaterial').appendChild(group);
+  }
+  function openPressDemo(showcase=false) {
+    if (state.exporting || pressDemo.open) return;
+    const wasPlaying=state.playing;
+    if(wasPlaying) pauseVideo();
+    const screen=$('pressScreen'), g=screen.getContext('2d',{alpha:false});
+    const seek=$('pressSeek'), toggle=$('pressToggle'), material=$('pressSample');
+    const config=fxSettings();
+    if(showcase) {
+      const item=new URLSearchParams(location.search).get('item');
+      Object.assign(config,{size:1,baseSpeed:1,pressCycles:0,pressSlow:true,pressSeed:0,
+        duration:0,pressMaterial:catalogue.ids.includes(item)?item:'mix',
+        color1:'#ff3b7a',color2:'#22d3ee',bg:'#0b1020'});
+    }
+    material.innerHTML=$('pressMaterial').innerHTML;
+    material.value=config.pressMaterial;
+    let playing=true, time=0, last=0, handle, dirty=true;
+    function setDuration() {
+      const {count,duration}=catalogue.timing(config);
+      if(!config.story || !config.duration) config.baseSpeed=1;
+      Object.assign(config,{pressCycles:count,duration,story:true});
+      seek.max=duration; seek.value=0;
+      time=0;last=0;dirty=true;
+    }
+    setDuration();
+    function draw(now) {
+      if (!pressDemo.open) return;
+      handle=requestAnimationFrame(draw);
+      if(!dirty && (!playing || now-last<1000/65)) return;
+      if(playing && last) time=(time+Math.min(.1,(now-last)/1000))%config.duration;
+      last=now;dirty=false;
+      seek.value=time;
+      window.FX.draw('press',g,0,0,screen.width,screen.height,time,config,time/config.duration);
+    }
+    function play(value) {
+      playing=value;last=0;
+      toggle.textContent=playing?'Ⅱ Пауза':'▶ Играть';
+    }
+    function selectItem(id) {
+      material.value=config.pressMaterial=id;
+      config.pressCycles=config.duration=0;
+      setDuration();play(true);
+    }
+    function jump(delta) {
+      const ids=catalogue.ids;
+      if(delta && (config.pressMaterial!=='mix'||config.pressCycles===1)) {
+        const index=ids.indexOf(catalogue.pick(config.pressMaterial,0,config.pressCycles,config.pressSeed));
+        selectItem(ids[(index+delta+ids.length)%ids.length]);
+        return;
+      }
+      const {count,duration,end}=catalogue.timing(config);
+      const u=Math.min(1,time/(duration*end)), speed=Math.max(-.9,Math.min(.9,config.baseSpeed-1));
+      const current=Math.min(count-1,Math.floor(count*(u+speed*u*(1-u))));
+      const index=(current+delta+count)%count;
+      // Обратное преобразование темпа из drawStage, чтобы попасть в начало хода.
+      const p=(index+(delta?.13:.28))/count;
+      time=duration*end*2*p/(1+speed+Math.sqrt((1+speed)**2-4*speed*p));
+      dirty=true;play(true);
+    }
+    material.onchange=()=>selectItem(material.value);
+    $('pressPrev').onclick=()=>jump(-1);
+    $('pressNext').onclick=()=>jump(1);
+    $('pressReplay').onclick=()=>jump(0);
+    toggle.onclick=()=>play(!playing);
+    seek.oninput=()=>{ play(false); time=+seek.value; dirty=true; };
+    pressDemo.onkeydown=e=>{
+      if(e.target===material || e.target===seek) return;
+      if(e.key==='ArrowLeft'||e.key==='ArrowRight') {
+        e.preventDefault();jump(e.key==='ArrowLeft'?-1:1);
+      }
+    };
+    $('pressUse').onclick=()=>{
+      state.effect='press';state.effectOn=true;
+      state.pressMaterial=config.pressMaterial;state.pressSeed=config.pressSeed;
+      if(showcase) {
+        state.zoneH=33; state.speed=1; state.size=1;
+        state.pressSlow=true; state.pressCycles=0;
+        state.color1=config.color1; state.color2=config.color2; state.fxBg=config.bg;
+      }
+      fxTime=0; syncUIFromState(); autosave(); pressDemo.close();
+    };
+    $('pressClose').onclick=()=>pressDemo.close();
+    pressDemo.onclose=()=>{
+      cancelAnimationFrame(handle);
+      if(state.effect==='press') { window.FX.reset(); fxWorkerReset(); }
+      if(wasPlaying) playVideo();
+    };
+    play(true);pressDemo.showModal();handle=requestAnimationFrame(draw);
+  }
+  $('pressPreview').onclick=()=>openPressDemo();
 
   /* ---------- старт ---------- */
   buildTemplates();
@@ -3874,7 +4106,6 @@
     const saved = JSON.parse(localStorage.getItem('shorts-settings') || 'null');
     if (saved) applySettings(saved); else syncUIFromState();
   } catch (e) { syncUIFromState(); }
-  updateFormatHint();
   updateEngineHint();
   probeFfmpegServer();
   updateExportButtons();
@@ -3889,6 +4120,7 @@
     });
   });
   initFxWorker();
+  if (new URLSearchParams(location.search).get('demo')==='press') openPressDemo(true);
   // Диагностика для проверок: состояние воркера/адаптива/планировщика
   window.ShortsDebug = { state, fxWorker, adaptive, previewScheduler, exportBitrate, exportProfile, diag };
   requestAnimationFrame(loop);

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Shorts Залипалки — редактор</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
-<link rel="stylesheet" href="style.css?v=20">
+<link rel="stylesheet" href="style.css?v=25">
 </head>
 <body>
 <header class="topbar">
@@ -123,6 +123,11 @@
       </section>
       <section class="card">
         <label class="check big"><input type="checkbox" id="effectOn" checked> Залипалка снизу включена</label>
+        <label class="check big"><input type="checkbox" id="story" checked> Финал к концу видео</label>
+        <p class="hint">Финиш привязан к обрезке. Без видео новые сцены повторяются, а с выключенным финалом можно крутить эффекты бесконечно.</p>
+        <label class="fld"><span>Коллекция</span>
+          <select id="fxGroup"><option value="all">Все 31</option><option value="new">Новые испытания · 12</option><option value="classic">Классика · 19</option></select>
+        </label>
         <div class="effects-grid" id="effectsGrid"></div>
       </section>
       <section class="card" id="effectSettings">
@@ -137,6 +142,19 @@
         <p class="hint">Предпросмотр уменьшен, чтобы не грузить компьютер. Экспорт всегда в полном 1080×1920. Если кадр тяжёлый, разрешение предпросмотра само просядет ещё.</p>
         <label class="fld"><span>Высота зоны <b id="zoneVal">40%</b></span></label>
         <input type="range" id="zoneH" min="20" max="60" value="40">
+        <div id="pressSettings" hidden>
+          <button type="button" class="btn wide" id="pressPreview">⛶ Смотреть пресс крупно</button>
+          <label class="fld"><span>Что давим</span>
+            <select id="pressMaterial">
+              <option value="mix">Серия без повторов</option>
+            </select>
+          </label>
+          <button type="button" class="btn wide" id="pressShuffle">⤨ Перемешать серию</button>
+          <label class="fld"><span>Число циклов <b id="pressCountVal">Авто</b></span></label>
+          <input type="range" id="pressCycles" min="0" max="25" value="0" aria-label="Число циклов пресса">
+          <label class="check"><input type="checkbox" id="pressSlow" checked> Замедлить разлёт осколков</label>
+          <p class="hint">Авто подбирает число ударов под длину видео, примерно по одному за 3,25 с. В конце серии — кристалл. Шкала на поршне показывает условную нагрузку.</p>
+        </div>
         <label class="fld"><span><span id="countLabel">Количество колец / шариков</span> <b id="countVal">40</b></span></label>
         <input type="range" id="fxCount" min="5" max="200" value="40">
         <label class="fld"><span>Скорость <b id="speedVal">1.0×</b></span></label>
@@ -195,31 +213,39 @@
       </section>
       <section class="card">
         <h2>Экспорт</h2>
-        <label class="fld"><span>Движок экспорта</span>
-          <select id="expEngine">
-            <option value="auto" selected>🤖 Авто (ffmpeg через локальный сервер, если запущен)</option>
-            <option value="ffmpeg">🎞 ffmpeg (стабильный, через локальный сервер)</option>
-            <option value="fast">⚡ Быстрый (WebCodecs, MP4)</option>
-            <option value="realtime">Обычный (реальное время)</option>
+        <label class="fld"><span>Язык видео</span>
+          <select id="videoLanguage">
+            <option value="">Не указывать</option>
+            <option value="rus">Русский</option>
+            <option value="eng">Английский</option>
+            <option value="ara">Арабский</option>
+            <option value="aze">Азербайджанский</option>
+            <option value="hye">Армянский</option>
+            <option value="bel">Белорусский</option>
+            <option value="deu">Немецкий</option>
+            <option value="spa">Испанский</option>
+            <option value="ita">Итальянский</option>
+            <option value="kaz">Казахский</option>
+            <option value="kir">Киргизский</option>
+            <option value="zho">Китайский</option>
+            <option value="kor">Корейский</option>
+            <option value="por">Португальский</option>
+            <option value="tgk">Таджикский</option>
+            <option value="tur">Турецкий</option>
+            <option value="uzb">Узбекский</option>
+            <option value="ukr">Украинский</option>
+            <option value="fra">Французский</option>
+            <option value="hin">Хинди</option>
+            <option value="jpn">Японский</option>
+            <option value="zxx">Без речи</option>
           </select>
         </label>
+        <p class="hint">Для всех MP4 в очереди. Язык публикации в YouTube Studio указывается отдельно.</p>
+        <input type="hidden" id="expEngine" value="ffmpeg">
+        <input type="hidden" id="expFormat" value="mp4">
+        <input type="hidden" id="expRes" value="1080">
+        <p hidden id="formatHint"></p>
         <p class="hint" id="engineHint"></p>
-        <label class="fld"><span>Формат (только для обычного движка)</span>
-          <select id="expFormat">
-            <option value="auto">Авто (MP4, если браузер умеет)</option>
-            <option value="mp4">MP4</option>
-            <option value="webm">WebM</option>
-          </select>
-        </label>
-        <p class="hint" id="formatHint"></p>
-        <label class="fld"><span>Разрешение обычного движка</span>
-          <select id="expRes">
-            <option value="auto" selected>🤖 Авто = 1080×1920 (качество сами не режем)</option>
-            <option value="1080">1080×1920 (полное)</option>
-            <option value="720">720×1280 (лёгкий режим, плавнее)</option>
-          </select>
-        </label>
-        <p class="hint" id="resHint">Разрешение обычного движка меняется только вручную. Авто не снижает ни разрешение, ни битрейт: если комп не тянет realtime, сайт честно покажет выпавшие кадры. Офлайн-движки всегда пишут 1080×1920 покадрово.</p>
         <label class="fld"><span>Кадров в секунду</span>
           <select id="expFps"><option value="30" selected>30 fps (рекомендуется)</option><option value="60">60 fps (вдвое дольше экспорт)</option></select>
         </label>
@@ -240,7 +266,7 @@
             <option value="max">Максимальное (CRF 17, файл ещё больше)</option>
           </select>
         </label>
-        <p class="hint">CRF работает в ffmpeg-экспорте. В браузерных движках высокое качество означает битрейт у потолка: 16 Мбит/с при 30 fps, 25 при 60.</p>
+        <p class="hint">Для быстрого экспорта выбери обычный профиль. В режимах высокого качества FFmpeg использует CRF на CPU или CQP на VAAPI.</p>
         <label class="fld"><span>Качество залипалки в экспорте</span>
           <select id="expFxQuality">
             <option value="fast" selected>Быстро (без тяжёлых теней, выглядит почти так же)</option>
@@ -250,7 +276,7 @@
         <label class="check"><input type="checkbox" id="expAudio" checked> Со звуком исходного видео</label>
         <button class="btn primary wide" id="btnExport2" disabled>⬇ Экспортировать текущий ролик</button>
         <button class="btn wide" id="btnExportAll" disabled>📦 Экспортировать всю очередь</button>
-        <p class="hint">Стабильный путь: запусти сайт одной командой python3 server.py — экспорт пойдёт через локальный ffmpeg офлайн, каждый кадр гарантированно в файле, готовые ролики также лягут в папку exports. Быстрый браузерный движок рендерит покадрово, кадров не теряет. Обычный пишет в реальном времени: ролик на 40 секунд пишется 40 секунд, вкладку не сворачивать. Во время обычного экспорта покажу реальный fps рендера: если он ниже выбранного, файл будет дёргаться, включи лёгкий режим 720×1280.</p>
+        <p class="hint">MP4 · H.264 + AAC. Копия сохраняется в папке exports. С баннерами или полупрозрачной зоной экспорт занимает больше времени.</p>
       </section>
       <section class="card">
         <h2>🧾 Логи</h2>
@@ -278,6 +304,26 @@
   </aside>
 </main>
 
+<dialog id="pressDemo" aria-labelledby="pressName">
+  <div class="pressHead">
+    <strong id="pressName">Гидравлический пресс</strong>
+    <div class="pressTransport">
+      <button class="btn small" id="pressReplay">↻ Повтор удара</button>
+      <button class="btn ghost small" id="pressClose" aria-label="Закрыть">✕</button>
+    </div>
+  </div>
+  <canvas id="pressScreen" width="1080" height="628"></canvas>
+  <input id="pressSeek" type="range" min="0" max="19" step="0.01" value="0" aria-label="Перемотка пресса">
+  <div class="pressControls">
+    <div class="pressTransport">
+      <button id="pressPrev" class="btn" title="Предыдущий предмет (←)" aria-label="Предыдущий предмет">←</button>
+      <button id="pressToggle" class="btn">Ⅱ Пауза</button>
+      <button id="pressNext" class="btn" title="Следующий предмет (→)" aria-label="Следующий предмет">→</button>
+    </div>
+    <select id="pressSample" aria-label="Материал в предпросмотре"></select>
+    <button id="pressUse" class="btn primary">В редактор</button>
+  </div>
+</dialog>
 <video id="srcVideo" playsinline crossorigin="anonymous" hidden></video>
 <div id="saveResult" class="save-result" hidden></div>
 <div id="toast" class="toast" hidden></div>
@@ -297,7 +343,10 @@
 </div>
 
 <script src="perf.js?v=20"></script>
-<script src="effects.js?v=20"></script>
-<script src="app.js?v=20"></script>
+<script src="press-items.js?v=25"></script>
+<script src="press.js?v=25"></script>
+<script src="challenges.js?v=25"></script>
+<script src="effects.js?v=25"></script>
+<script src="app.js?v=25"></script>
 </body>
 </html>

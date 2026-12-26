@@ -222,3 +222,25 @@ input[type=range]{width:100%;accent-color:var(--accent);height:26px;cursor:point
 .log-viewer-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
 .log-viewer-head h3{margin:0;font-size:20px}
 #logViewerText{flex:1;overflow:auto;background:#070a16;border:1px solid var(--border);border-radius:12px;padding:14px;font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#dbe4ff;white-space:pre-wrap;word-break:break-word;margin:0 0 14px}
+.effects-grid{max-height:360px;overflow-y:auto;scrollbar-width:thin;align-content:start}
+#effectSettings .fld[hidden],#fxCount[hidden]{display:none}
+#pressDemo{margin:auto;padding:16px;width:min(940px,96vw,128vh);color:var(--text);background:var(--panel);border:1px solid #354264;border-radius:20px;box-shadow:0 20px 90px #000b}
+#pressDemo::backdrop{background:#040916dc;backdrop-filter:blur(8px)}
+#pressScreen{display:block;width:100%;height:auto;border-radius:12px}
+.pressHead,.pressControls{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.pressHead{margin-bottom:14px;font-size:18px}
+.pressControls{margin-top:5px;flex-wrap:wrap}
+.pressControls select{flex:1;min-width:145px;width:auto}
+#pressToggle{min-width:106px}
+.pressTransport{display:flex;align-items:center;gap:6px}
+#pressNext,#pressPrev{font-size:18px;padding:7px 12px}
+#pressShuffle[hidden]{display:none}
+#pressSeek{margin:12px 0 6px}
+@media(max-width:600px){
+  #pressDemo{padding:10px}
+  .pressHead{font-size:15px;gap:5px}
+  .pressControls,.pressTransport{gap:4px}
+  .pressControls select{order:-1;flex-basis:100%;margin-bottom:6px}
+  #pressToggle{min-width:80px}
+  .pressControls .btn{padding:8px;font-size:13px}
+}

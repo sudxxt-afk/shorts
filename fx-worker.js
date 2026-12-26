@@ -10,7 +10,7 @@ self.document = {
     return new OffscreenCanvas(1, 1);
   },
 };
-importScripts('effects.js?v=19');
+importScripts('press-items.js?v=25', 'press.js?v=25', 'challenges.js?v=25', 'effects.js?v=25');
 
 let canvas = null;
 let ctx = null;
